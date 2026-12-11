@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-# validate isn't pip-installed; make the folder holding the package importable
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# Make the validate package importable without installing it
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 RAW_SETTINGS = {
     "input": {"start_from": "dicom", "data_dir": "/data/cohort", "predictors_csv": None,

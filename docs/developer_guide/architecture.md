@@ -6,7 +6,7 @@ structure operations, DVH metrics and the dosimetric models.
 
 ## Modules
 
-The repository root is itself the `validate` package.
+The `validate` package is the `validate/` folder in the repository.
 
 | Module | Role |
 |---|---|

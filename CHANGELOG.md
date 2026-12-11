@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
 ### Added
 
 - `installMissingModels` passes extra options (such as `weightsUrl`) on to pyCERR's
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Source moved from the repository root into the `validate/` folder.
 - GUI redesign: altered layout, spacing, tab appearance; disabled controls keep their state visible.
 - Font sizes follow the platform's default font (at least 10 pt) for legible display across different OS.
 - Plan info moved to the header (shared by Segment and Model tabs).

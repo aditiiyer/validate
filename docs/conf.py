@@ -5,8 +5,7 @@ Build from the repository root:
     pip install -r docs/requirements.txt
     sphinx-build -W -b html docs docs/_build/html
 
-The repository root is itself the "validate" package, so its parent folder is put on
-sys.path for the API reference. The heavy dependencies (pyCERR, PyQt5, ...) are mocked,
+The repository root is put on sys.path for the API reference. The heavy dependencies (pyCERR, PyQt5, ...) are mocked,
 so the docs build without installing them.
 """
 
@@ -15,7 +14,7 @@ import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO.parent))
+sys.path.insert(0, str(REPO))
 
 with open(REPO / "pyproject.toml", "rb") as f:
     _project = tomllib.load(f)["project"]

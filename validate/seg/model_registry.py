@@ -13,7 +13,7 @@ from pathlib import Path
 
 from cerr.ai_models import install_utils
 
-REGISTRY_PATH = Path(__file__).resolve().parent.parent / "ai_model_installs.yaml"
+REGISTRY_PATH = Path(__file__).resolve().parents[2] / "ai_model_installs.yaml"
 
 
 def readRegistry():
