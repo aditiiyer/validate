@@ -16,7 +16,8 @@ from validate.gui.worker import InstallWorker, SegmentWorker
 from validate.gui import theme
 from validate.seg import model_registry
 from validate.seg.structures import listReqdAISegModels
-from validate import logs, notify
+from validate import logs
+from validate.gui import notify
 from validate.core import analysis
 
 STATUS_TEXT = {"installed": ("Installed", "#3ecf8e"),

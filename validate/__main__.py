@@ -2,7 +2,7 @@ import sys
 
 from PyQt5.QtWidgets import QApplication
 
-from validate.gui.main_window import MainWindow
+from validate.gui.xerostomia_gui.main_window import MainWindow
 from validate.gui import theme
 
 

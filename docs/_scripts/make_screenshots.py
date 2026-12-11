@@ -120,7 +120,7 @@ class FakeWorker(QObject):
 
 
 def patchValidate():
-    from validate.gui import segment_tab, model_tab
+    from validate.gui.xerostomia_gui import segment_tab, model_tab
     from validate.seg import model_registry
     model_registry.getDefaultInstallDir = lambda: str(INSTALL_DIR)
     segment_tab.model_registry.installStatus = lambda num, installDir: INSTALL_STATUS["value"]
@@ -130,7 +130,7 @@ def patchValidate():
 
 
 def newWindow():
-    from validate.gui.main_window import MainWindow
+    from validate.gui.xerostomia_gui.main_window import MainWindow
     window = MainWindow()
     window.setAttribute(Qt.WA_DontShowOnScreen)
     window.show()

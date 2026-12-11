@@ -11,11 +11,12 @@ The `validate` package is the `validate/` folder in the repository.
 | Module | Role |
 |---|---|
 | `__main__.py` | Entry point (`python -m validate`): applies the theme and opens the main window. |
-| `gui/main_window.py` | Shared **Analysis** settings, the tabs, and saving settings (`ensureSaved`). |
-| `gui/segment_tab.py`, `gui/model_tab.py` | The **Segment** and **Model** tabs. |
+| `gui/xerostomia_gui/main_window.py` | Shared **Analysis** settings, the tabs, and saving settings (`ensureSaved`). |
+| `gui/xerostomia_gui/segment_tab.py`, `gui/xerostomia_gui/model_tab.py` | The **Segment** and **Model** tabs. |
 | `gui/progress_and_logging.py` | `ManageRun`, the run/stop/log/progress behaviour both tabs share. |
 | `gui/worker.py` | `QThread` workers that install AI models and run the cohort functions off the GUI thread. |
 | `gui/theme.py` | The dark theme and font sizing. |
+| `gui/notify.py` | Optional email when a run ends. |
 | `run.py` | The cohort functions: `applyAutoSegToCohort`, `applyModelToCohort`, `deriveStructuresForCohort`. |
 | `core/analysis.py` | Reading, checking and writing `analysis.yaml`. |
 | `core/data_capsule.py` | `DataCapsule` (analysis-level settings) and `PatientRecord` (one per patient). |
@@ -26,7 +27,6 @@ The `validate` package is the `validate/` folder in the repository.
 | `seg/model_registry.py` | `ai_model_installs.yaml`: where each AI model is installed, with a hash of its weights. |
 | `modeling/apply_model.py` | Fractionation-correction inputs for a dosimetric model. |
 | `logs.py` | The task log, error logs, provenance and `segment_summary.csv`. |
-| `notify.py` | Optional email when a run ends. |
 
 ## How a run works
 

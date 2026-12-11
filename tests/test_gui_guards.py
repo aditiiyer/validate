@@ -1,4 +1,4 @@
-"""The main window's safeguards for task_log.yaml (gui/main_window.py):
+"""The main window's safeguards for task_log.yaml (gui/xerostomia_gui/main_window.py):
 - one run at a time: while a Segment run, Model run or AI model install is in
   progress, no other can start and settings can't be saved, since each run rewrites
   task_log.yaml;
@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from validate import logs
 from validate.core import analysis
-from validate.gui.main_window import MainWindow
+from validate.gui.xerostomia_gui.main_window import MainWindow
 
 APP = QApplication.instance() or QApplication([])
 

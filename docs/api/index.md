@@ -12,7 +12,6 @@ see {doc}`../developer_guide/architecture`.
 
    validate.run
    validate.logs
-   validate.notify
 ```
 
 ## Settings and data
@@ -48,11 +47,12 @@ see {doc}`../developer_guide/architecture`.
    :toctree: generated
    :nosignatures:
 
-   validate.gui.main_window
-   validate.gui.segment_tab
-   validate.gui.model_tab
-   validate.gui.performance_tab
+   validate.gui.xerostomia_gui.main_window
+   validate.gui.xerostomia_gui.segment_tab
+   validate.gui.xerostomia_gui.model_tab
+   validate.gui.xerostomia_gui.performance_tab
    validate.gui.progress_and_logging
    validate.gui.worker
    validate.gui.theme
+   validate.gui.notify
 ```

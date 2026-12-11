@@ -20,9 +20,9 @@ from PyQt5.QtWidgets import (
 
 from cerr.roe import dosimetric_models as doseModels
 
-from validate.gui.segment_tab import SegmentTab
-from validate.gui.model_tab import ModelTab
-from validate.gui.performance_tab import PerformanceTab
+from validate.gui.xerostomia_gui.segment_tab import SegmentTab
+from validate.gui.xerostomia_gui.model_tab import ModelTab
+from validate.gui.xerostomia_gui.performance_tab import PerformanceTab
 from validate.gui import theme
 from validate.core import analysis
 from validate.data_io.read_inputs import discoverPatients, inferFileFormat

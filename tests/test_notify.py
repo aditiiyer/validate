@@ -1,4 +1,4 @@
-"""Email when a run finishes (notify.py): the email's content, the address check, and
+"""Email when a run finishes (gui/notify.py): the email's content, the address check, and
 handing it to sendmail. sendmail itself is replaced with a stand-in; no email is sent."""
 
 import subprocess
@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from validate import notify
+from validate.gui import notify
 
 
 def _body(message):
