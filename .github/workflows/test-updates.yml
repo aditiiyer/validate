@@ -1,0 +1,36 @@
+# Lint and test validate on every push to main or testing.
+name: Test updates
+
+on:
+  push:
+    branches: [main, testing]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Check for Python syntax errors (flake8)
+        run: |
+          uvx --python 3.11 flake8 . --count --select=E9,F7 --show-source --statistics \
+            --extend-exclude=.venv,docs/_build,.ipynb_checkpoints \
+            || { echo "::error::Python syntax errors found; see the flake8 output above."; exit 1; }
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # Libraries Qt needs to create widgets without a display
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - name: Install validate and its locked dependencies
+        run: uv sync --frozen --python 3.11
+      - name: Run the test suite (pytest), without the GUI-specific tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --frozen --with pytest python -m pytest -q --ignore=tests/test_ril_gui.py --ignore=tests/test_notify.py

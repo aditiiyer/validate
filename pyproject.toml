@@ -11,14 +11,23 @@ license-files = ["LICENSE"]
 authors = [
   { name = "Aditi Iyer", email = "iyera@mskcc.org" },
 ]
-requires-python = ">=3.9"
+requires-python = "==3.11.*"
 dependencies = [
     "pycerr",
-    "pandas",
-    "pydicom",
-    "PyYAML",
-    "PyQt5",
-    "psutil",
+    "pandas==3.1.1",
+    "pydicom==3.0.2",
+    "PyYAML==6.0.3",
+    "openpyxl==3.1.5",
+    "matplotlib==3.11.2",
+    "PyQt5==5.15.11",
+    "psutil==7.2.2",
+    # Pinned as they affect results (e.g. the SCRR)
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "scikit-learn==1.9.1",
+    "scikit-survival==0.28.0",
+    "statsmodels==0.15.0",
+    "SimpleITK==2.5.8",
 ]
 
 [project.urls]
@@ -32,3 +41,6 @@ include = ["validate*"]
 
 [tool.setuptools.package-data]
 "validate.gui" = ["*.svg"]
+
+[tool.uv.sources]
+pycerr = { git = "https://github.com/aditiiyer/pyCERR.git", branch = "roe-models" } #Temporary. Will eventually point to pyCERR pip release.
