@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Python 3.11, and dependencies are pinned. 
+- Output folder: `analysis/` (`analysis.yaml`, `task_logs/`) and `results/<run id>/`. Each run has
+  its own read-only task log and error log. Task logs record each patient's status only (`OK`, `Encountered warning`,
+  `Skipping. Encountered error.`). Errors and warnings go to the error log. A stopped, failed or crashed
+  run can be resumed if its settings and input CSVs are unchanged.
+- `analysis.yaml` has a section recording GUI selections. It may be incomplete while
+  selections are made, and is checked in full before a run.
+
 ## [0.7.0] - 2026-12-11
 
 ### Changed
@@ -14,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Xerostomia GUI modules moved into `validate/gui/xerostomia_gui/`; `notify.py` moved
   into `validate/gui/`.
 
-## [0.6.0] - 2026-12-11
+## [0.6.0] - 2026-11-25
 
 ### Added
 

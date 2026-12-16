@@ -91,6 +91,8 @@ INVALID_CASES = {
                                  "input.data_dir must be null"),
     "predictors without predictors_csv": (lambda s: (_predictorsMode(s), _set("input.predictors_csv", None)(s)),
                                           "input.predictors_csv is required"),
+    "predictors with segmentations_dir": (lambda s: (_predictorsMode(s), _set("input.segmentations_dir", "/seg")(s)),
+                                          "input.segmentations_dir applies to raw data only"),
     "predictors with ai_models": (lambda s: (_predictorsMode(s),
                                              _set("segment", {"ai_models": ["CT_HeadAndNeck_OARs"],
                                                               "install_dir": "/models"})(s)),
@@ -201,3 +203,81 @@ def test_changeAffectsTabs(key, value, changedTabs):
     changed = {tab for tab in ("segment", "model")
                if analysis.tabSettings(RAW_SETTINGS, tab) != analysis.tabSettings(new, tab)}
     assert changed == changedTabs
+
+
+# GUI sections: each GUI's selections, checked per GUI
+
+RIL_SELECTIONS = {"center_id": "MSK", "model": "B1", "validation_level": "L1", "input_data": "/data/ril.csv",
+                  "fractionation_correction": "No"}
+
+
+def test_guiSectionWithoutPipelinePasses():
+    analysis.checkSettings({"gui": "ril", "ril": RIL_SELECTIONS})
+
+
+GUI_INVALID_CASES = {
+    "unknown gui": ({"gui": "lung"}, "gui must be one of ['ril', 'xerostomia'], got 'lung'."),
+    "another GUI's section": ({"gui": "ril", "ril": RIL_SELECTIONS, "xerostomia": {}},
+                              "Section 'xerostomia' applies to gui: xerostomia only."),
+    "unknown key": ({"gui": "ril", "ril": {**RIL_SELECTIONS, "colour": "red"}}, "Unknown key 'ril.colour'."),
+    "required key blank": ({"gui": "ril", "ril": {**RIL_SELECTIONS, "input_data": ""}}, "ril.input_data is required."),
+    "pipeline GUI without pipeline sections": ({"gui": "xerostomia", "xerostomia": {
+        "center_id": "UMCG", "stage": "L1", "data_dir": "/data", "predictors_csv": "/data/p.csv"}},
+        "input.start_from is required."),
+}
+
+
+@pytest.mark.parametrize("settings, message", GUI_INVALID_CASES.values(), ids=GUI_INVALID_CASES.keys())
+def test_invalidGuiSettingsRaise(settings, message):
+    with pytest.raises(ValueError, match="Invalid analysis.yaml") as excInfo:
+        analysis.checkSettings(settings)
+    assert message in str(excInfo.value)
+
+
+def test_incompleteSettingsPassWhileChoosing():
+    settings = {"gui": "xerostomia", "xerostomia": {"stage": "L1"}, "input": {"start_from": "dicom"}}
+    analysis.checkSettings(settings, complete=False)
+    with pytest.raises(ValueError) as excInfo:
+        analysis.checkSettings(settings)
+    for message in ("xerostomia.center_id is required.", "input.data_dir is required", "model is required."):
+        assert message in str(excInfo.value)
+
+
+def test_invalidValueRefusedWhileChoosing():
+    with pytest.raises(ValueError, match="compute.device must be one of"):
+        analysis.checkSettings({"compute": {"device": "tpu"}}, complete=False)
+
+
+def test_saveSettingsAcceptsIncompleteSettings(tmp_path):
+    settings = {"gui": "ril", "ril": {"center_id": "MSK"}}
+    analysis.saveSettings(settings, tmp_path)
+    assert analysis.readSettings(tmp_path) == settings
+
+
+# Settings hash: the settings and the input files they name
+
+def test_settingsHashIgnoresKeyOrder():
+    reordered = dict(reversed(list(copy.deepcopy(RAW_SETTINGS).items())))
+    assert analysis.settingsHash(reordered) == analysis.settingsHash(RAW_SETTINGS)
+
+
+def test_settingsHashChangesWithInputCsv(tmp_path):
+    csvPath = tmp_path / "ril.csv"
+    csvPath.write_text("patient_id,mld\n1,10\n")
+    settings = {"gui": "ril", "ril": {**RIL_SELECTIONS, "input_data": str(csvPath)}}
+    before = analysis.settingsHash(settings)
+    assert analysis.inputFileHashes(settings) == {"ril.input_data": analysis._fileSha256(csvPath)}
+
+    csvPath.write_text("patient_id,mld\n1,11\n")
+    assert analysis.settingsHash(settings) != before
+
+
+def test_settingsHashChangesWithSettings():
+    changed = copy.deepcopy(RAW_SETTINGS)
+    changed["compute"]["device"] = "gpu"
+    assert analysis.settingsHash(changed) != analysis.settingsHash(RAW_SETTINGS)
+
+
+def test_missingInputFileHashedAsNone():
+    settings = {"gui": "ril", "ril": {**RIL_SELECTIONS, "input_data": "/no/such/file.csv"}}
+    assert analysis.inputFileHashes(settings) == {"ril.input_data": None}

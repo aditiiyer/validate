@@ -29,7 +29,7 @@ class ManageRun(QWidget):
     """Manage progress (run, stop, log) and report status.
     Used by both the Segment and Model tabs.
     """
-    TAB = None              # "segment" or "model" (see logs.TABS)
+    TAB = None              # "segment" or "model"
     RESULTS_LABEL = None    # e.g. "NTCP results"
 
     def __init__(self, host, parent=None):
@@ -90,15 +90,12 @@ class ManageRun(QWidget):
     # Running
 
     def _onRun(self):
-        """Start a run: save the settings (asking first), check they haven't changed
-        since this tab's results were made, then start the tab's worker."""
+        """Start a run: save the settings (asking first), then start the tab's worker."""
         if not self.host.checkIdle():      # one run at a time across the window
             return
         if not self.host.ensureSaved(required=True):
             return
         analysisDir = self.host.analysisDir()
-        if not self._checkSettingsUnchanged(analysisDir):
-            return
         worker = self._makeWorker(analysisDir)
         if worker is None:
             return
@@ -117,33 +114,6 @@ class ManageRun(QWidget):
         self._setRunning(True)
         self._runStarted = time.monotonic()
         worker.start()
-
-    def _checkSettingsUnchanged(self, analysisDir):
-        """If this tab's settings changed since its results were made (e.g.
-        analysis.yaml was edited by hand), offer to clear its results.
-        Returns False if the user cancels."""
-        try:
-            taskLog = logs.readTaskLog(analysisDir)
-        except ValueError as exc:
-            QMessageBox.critical(self, "Task log", str(exc))
-            return False
-        if taskLog is None:
-            return True
-        recorded = taskLog["settings_hash"].get(self.TAB)
-        current = logs.settingsHashes(Path(analysisDir) / "analysis.yaml")[self.TAB]
-        if recorded is None or recorded == current:
-            return True
-        box = QMessageBox(self)
-        box.setWindowTitle("Settings changed")
-        box.setText(f"The settings changed since the {self.RESULTS_LABEL} were made.\n"
-                    f"Clear the {self.RESULTS_LABEL} and run?")
-        clearBtn = box.addButton("Clear and run", QMessageBox.AcceptRole)
-        box.addButton(QMessageBox.Cancel)
-        box.exec_()
-        if box.clickedButton() is not clearBtn:
-            return False
-        logs.clearResults(analysisDir, self.TAB)
-        return True
 
     def _makeWorker(self, analysisDir):
         """Return the worker for this run, or None to cancel it."""
@@ -226,10 +196,11 @@ class ManageRun(QWidget):
     # Logs
 
     def _viewTaskLog(self):
-        """Open the analysis folder's task_log.yaml, or say there isn't one yet."""
+        """Open the analysis folder's latest task log, or say there isn't one yet."""
         analysisDir = self.host.analysisDir()
-        path = Path(analysisDir) / logs.TASK_LOG_NAME if analysisDir else None
-        if path is None or not path.exists():
+        runs = logs.taskLogs(analysisDir) if analysisDir else []
+        path = runs[-1][0] if runs else None
+        if path is None:
             QMessageBox.information(self, "Task log", "No task log yet; it's written by the first run.")
             return
         self._openPath(path)
@@ -240,7 +211,7 @@ class ManageRun(QWidget):
         path = self._errorLogPath
         analysisDir = self.host.analysisDir()
         if path is None and analysisDir:
-            errorLogs = sorted((Path(analysisDir) / logs.LOG_DIR_NAME).glob("error_log_*.txt"))
+            errorLogs = sorted((Path(analysisDir) / logs.TASK_LOGS_DIR).glob(f"{logs.ERROR_LOG_PREFIX}*.txt"))
             path = errorLogs[-1] if errorLogs else None
         if path is None:
             QMessageBox.information(self, "Error log", "No error log yet; one is written by each run.")

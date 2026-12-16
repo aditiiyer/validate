@@ -6,7 +6,7 @@ it, and how to test, document and release it.
 | Page | Read it to |
 |---|---|
 | {doc}`architecture` | See how the modules fit together and how data flows through a run. |
-| {doc}`settings_and_logs` | Understand `analysis.yaml`, `task_log.yaml` and when results are cleared. |
+| {doc}`settings_and_logs` | Understand the output folder, `analysis.yaml`, task logs and resuming a run. |
 | {doc}`extending` | Add a derived structure, an AI model or a dosimetric model. |
 | {doc}`contributing` | Set up a development install, run the tests, build these docs, release. |
 

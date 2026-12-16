@@ -55,11 +55,12 @@ from cerr import plan_container as pc
 from cerr.roe import dosimetric_models as doseModels
 
 from validate.core.analysis import FILE_NAME as SETTINGS_FILE_NAME
-from validate.logs import LOG_DIR_NAME, TASK_LOG_NAME
+from validate.logs import RESULTS_DIR, TASK_LOG_NAME, TASK_LOGS_DIR
 
 IMAGE_FILE_EXTENSIONS = (".nii", ".nii.gz", ".nrrd")
-# validate's own outputs, which may sit in the cohort folder when it is also the analysis folder
-VALIDATE_OUTPUT_NAMES = {LOG_DIR_NAME, SETTINGS_FILE_NAME, TASK_LOG_NAME}
+# validate's own outputs, which may sit in the cohort folder when it is also the output or analysis
+# folder (TASK_LOG_NAME and _autoseg_logs: written by validate 0.7 and earlier)
+VALIDATE_OUTPUT_NAMES = {"analysis", RESULTS_DIR, TASK_LOGS_DIR, SETTINGS_FILE_NAME, TASK_LOG_NAME, "_autoseg_logs"}
 PLAN_INFO_COLUMNS = ["ID", "Plan name", "Prescribed dose (Gy)",
                      "Fraction size (Gy)", "Fraction number"]
 
@@ -72,9 +73,9 @@ def discoverPatients(cohortDir):
 
     Returns:
         list of (patientId, dicomDir) tuples, sorted by patientId. validate's
-        own outputs (VALIDATE_OUTPUT_NAMES: the log folder, settings file and
-        task log) are skipped, since the cohort folder may also be the
-        analysis folder, and so are analysis folders inside the cohort folder
+        own outputs (VALIDATE_OUTPUT_NAMES: the analysis, results and log folders,
+        settings file and task log) are skipped, since the cohort folder may
+        also be the output or analysis folder, and so are analysis folders inside the cohort folder
         (subfolders holding a settings file).
     """
     entries = []

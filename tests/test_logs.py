@@ -1,210 +1,219 @@
-"""Test 16 and the task log helpers: starting runs, per-tab settings, results,
-summary and provenance (logs.py)."""
+"""Task logs and error logs (logs.py): one task log per run, resume chains, read-only logs, and
+provenance."""
 
 import copy
-import csv
+import os
 import platform
-import re
 from pathlib import Path
 
 import pytest
 import yaml
 
 from validate import logs
+from validate.core import analysis
 
 from conftest import RAW_SETTINGS, writeYaml
 
 
-def _startRun(analysisDir, tab="model", errorLogPath=None, details=None):
-    return logs.startRun(analysisDir, analysisDir / "analysis.yaml", tab,
-                         errorLogPath=errorLogPath, details=details)
+def _read(path):
+    return yaml.safe_load(Path(path).read_text())
 
 
-def _readTaskLog(analysisDir):
-    with open(analysisDir / logs.TASK_LOG_NAME) as f:
-        return yaml.safe_load(f)
+def _errorLines(taskLog):
+    taskLog.errorLog.close()
+    return Path(taskLog.errorLog.path).read_text().splitlines()
 
 
-def _changeSettings(analysisDir, key, value):
+def _settings(**changes):
     settings = copy.deepcopy(RAW_SETTINGS)
-    section, name = key.split(".")
-    settings[section][name] = value
-    writeYaml(analysisDir / "analysis.yaml", settings)
+    for key, value in changes.items():
+        section, name = key.split("__")
+        settings[section][name] = value
+    return settings
 
 
-# 16. Starting and resuming task_log.yaml
+# A new run
 
-def test_newTaskLogCreated(analysisDir):
-    errorLogPath = analysisDir / logs.LOG_DIR_NAME / "error_log_20260101_000000.txt"
-    taskLog, runIndex = _startRun(analysisDir, "model", errorLogPath,
-                                  details=logs.modelFileProvenance(analysisDir / "model.json"))
+def test_newRunWritesTaskLogAndErrorLog(analysisDir):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
 
-    assert runIndex == 0
-    assert taskLog == _readTaskLog(analysisDir)
-    assert taskLog["settings_hash"] == {
-        "segment": None, "model": logs.settingsHashes(analysisDir / "analysis.yaml")["model"]}
-    assert taskLog["patients"] == {}
-    run = taskLog["runs"][0]
-    assert run["tab"] == "model"
-    assert run["finished"] is None
-    assert run["device"] == "cpu"
-    assert run["provenance_id"]
-    assert run["provenance"]["model_file_sha256"]
-    assert run["error_log"] == f"{logs.LOG_DIR_NAME}/error_log_20260101_000000.txt"
-
-
-def test_sameSettingsResume(analysisDir):
-    _startRun(analysisDir)
-    # Comments, key order and formatting don't count as different settings
-    reordered = dict(reversed(list(RAW_SETTINGS.items())))
-    (analysisDir / "analysis.yaml").write_text("# my analysis\n" + yaml.safe_dump(reordered, indent=4))
-    taskLog, runIndex = _startRun(analysisDir)
-
-    assert runIndex == 1
-    assert len(_readTaskLog(analysisDir)["runs"]) == 2
+    runId = taskLog.runId
+    assert taskLog.path == analysisDir / "task_logs" / f"task_log_{runId}.yaml"
+    assert taskLog.errorLog.path == analysisDir / "task_logs" / f"error_log_{runId}.txt"
+    data = _read(taskLog.path)
+    assert data["run_id"] == runId
+    assert data["task"] == "model"
+    assert data["status"] == logs.RUNNING
+    assert data["ended"] is None
+    assert data["resumes_from"] is None
+    assert data["settings"] == RAW_SETTINGS
+    assert data["settings_hash"] == analysis.settingsHash(RAW_SETTINGS)
+    assert data["error_log"] == f"error_log_{runId}.txt"
+    assert data["results_dir"] == f"results/{runId}"
+    assert data["patients"] == {} and data["outputs"] == []
+    assert taskLog.resultsDir == analysisDir.parent.resolve() / "results" / runId
 
 
-@pytest.mark.parametrize("key, value, refusedTab, allowedTab", [
-    ("input.predictors_csv", "/data/predictors.csv", "model", "segment"),
-    ("compute.device", "gpu", "segment", "model"),
-])
-def test_onlyChangedTabRefused(analysisDir, key, value, refusedTab, allowedTab):
-    _startRun(analysisDir, "segment")
-    _startRun(analysisDir, "model")
-    _changeSettings(analysisDir, key, value)
-
-    with pytest.raises(logs.SettingsChangedError, match=f"The {refusedTab} settings changed") as excInfo:
-        _startRun(analysisDir, refusedTab)
-    assert excInfo.value.tab == refusedTab
-    _, runIndex = _startRun(analysisDir, allowedTab)
-    assert runIndex == 2
+def test_incompleteSettingsRefused(analysisDir):
+    settings = copy.deepcopy(RAW_SETTINGS)
+    del settings["model"]
+    with pytest.raises(ValueError, match="model is required"):
+        logs.TaskLog.start(analysisDir, "model", settings)
+    assert not list(analysisDir.glob("task_logs/task_log_*"))
 
 
-def test_firstRunOfTabAcceptsCurrentSettings(analysisDir):
-    _startRun(analysisDir, "model")
-    _changeSettings(analysisDir, "compute.device", "gpu")
-    _, runIndex = _startRun(analysisDir, "segment")      # segment hasn't run yet
-    assert runIndex == 1
+def test_runIdsUnique(analysisDir, monkeypatch):
+    class FixedTime:
+        @staticmethod
+        def now():
+            from datetime import datetime
+            return datetime(2026, 12, 16, 14, 32, 5)
+    monkeypatch.setattr(logs, "datetime", FixedTime)
+    first = logs.TaskLog.start(analysisDir, "model")
+    second = logs.TaskLog.start(analysisDir, "model")
+    assert (first.runId, second.runId) == ("20261216_143205", "20261216_143205_2")
 
 
-@pytest.mark.parametrize("content, message", [
-    ("", "is empty or isn't a validate task log"),
-    ("just some text\n", "is empty or isn't a validate task log"),
-    ("settings_hash: abc\n", "is empty or isn't a validate task log"),
-    ("runs: [unclosed\n", "can't be read as YAML"),
-    ("settings_hash: abc\nruns: []\npatients: {}\n", "written by an earlier version of validate"),
-], ids=["empty", "not a mapping", "missing keys", "invalid YAML", "earlier format"])
-def test_damagedTaskLogRefused(analysisDir, content, message):
-    (analysisDir / logs.TASK_LOG_NAME).write_text(content)
-    with pytest.raises(ValueError, match=message):
-        _startRun(analysisDir)
-    # The damaged file is left as it was
-    assert (analysisDir / logs.TASK_LOG_NAME).read_text() == content
+def test_errorLogGivenSetsRunId(analysisDir):
+    errorLog = logs.ErrorLog(analysisDir)
+    taskLog = logs.TaskLog.start(analysisDir, "model", errorLog=errorLog)
+    assert taskLog.runId == errorLog.runId
+    assert _read(taskLog.path)["error_log"] == errorLog.path.name
 
 
-# Results
+# Patient statuses: details go to the error log only
 
-def test_resultsRecordedWithRun(analysisDir):
-    taskLog, runIndex = _startRun(analysisDir, "segment")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment",
-                      {"status": "ok", "files": ["pt1/pt1_seg.nii.gz"]}, key="CT_HeadAndNeck_OARs",
-                      warningMessages=["No dose plan given."])
-    taskLog, runIndex = _startRun(analysisDir, "model")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "ntcp", {"status": "ok", "value": 0.5})
+def test_patientStatuses(analysisDir):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
+    taskLog.recordPatient("pt1", files=["results/x/pt1.nii.gz"])
+    taskLog.recordPatient("pt2", ["Structure 'Parotids' matches 2 structures"])
+    taskLog.recordError("pt3", "Missing structure(s): Parotids", ["Low dose"])
 
-    assert _readTaskLog(analysisDir)["patients"]["pt1"] == {
-        "segment": {"CT_HeadAndNeck_OARs": {"status": "ok", "files": ["pt1/pt1_seg.nii.gz"],
-                                            "run": 0, "warnings": ["No dose plan given."]}},
-        "ntcp": {"status": "ok", "value": 0.5, "run": 1},
+    assert _read(taskLog.path)["patients"] == {
+        "pt1": {"status": "OK", "files": ["results/x/pt1.nii.gz"]},
+        "pt2": {"status": "Encountered warning"},
+        "pt3": {"status": "Skipping. Encountered error."},
     }
-
-
-def test_otherAIModelResultsKept(analysisDir):
-    taskLog, runIndex = _startRun(analysisDir, "segment")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment", {"status": "ok"}, key="ModelA")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment", {"status": "ok"}, key="ModelB")
-    assert set(_readTaskLog(analysisDir)["patients"]["pt1"]["segment"]) == {"ModelA", "ModelB"}
-
-
-def test_clearResultsOnlyClearsThatTab(analysisDir):
-    taskLog, runIndex = _startRun(analysisDir, "segment")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment", {"status": "ok"}, key="ModelA")
-    taskLog, runIndex = _startRun(analysisDir, "model")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "ntcp", {"status": "ok", "value": 0.5})
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt2", "ntcp", {"status": "ok", "value": 0.7})
-    _changeSettings(analysisDir, "model.name", "Dysphagia")
-
-    logs.clearResults(analysisDir, "model")
-    taskLog = _readTaskLog(analysisDir)
-    assert taskLog["patients"] == {"pt1": {"segment": {"ModelA": {"status": "ok", "run": 0}}}}
-    assert taskLog["settings_hash"]["model"] is None
-    assert taskLog["settings_hash"]["segment"] is not None
-    assert len(taskLog["runs"]) == 2                     # run history is kept
-    _, runIndex = _startRun(analysisDir, "model")        # the model tab can run again
-    assert runIndex == 2
-
-
-def test_clearResultsWithNoTaskLog(analysisDir):
-    assert logs.clearResults(analysisDir, "model") is None
-
-
-# isSegmented: done only if the run succeeded and its files are still there
-
-def _segmentedLog(analysisDir, status="ok", files=("pt1/pt1_seg.nii.gz",)):
-    taskLog, runIndex = _startRun(analysisDir, "segment")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment",
-                      {"status": status, "files": list(files)}, key="ModelA")
-    return taskLog
-
-
-def _noTaskLog(analysisDir, status, files):
-    return None
-
-
-def _writeOutputs(analysisDir, names):
-    (analysisDir / "pt1").mkdir()
-    for name in names:
-        (analysisDir / "pt1" / name).touch()
-
-
-@pytest.mark.parametrize("outputFiles, status, recorded, patientId, aiModel, makeTaskLog, expected", [
-    (["pt1_seg.nii.gz"], "ok", ["pt1/pt1_seg.nii.gz"], "pt1", "ModelA", _segmentedLog, True),
-    ([], "ok", ["pt1/pt1_seg.nii.gz"], "pt1", "ModelA", _segmentedLog, False),
-    (["pt1_seg.nii.gz"], "error", ["pt1/pt1_seg.nii.gz"], "pt1", "ModelA", _segmentedLog, False),
-    (["pt1_seg.nii.gz"], "ok", [], "pt1", "ModelA", _segmentedLog, False),
-    (["pt1_seg.nii.gz"], "ok", ["pt1/pt1_seg.nii.gz"], "pt2", "ModelA", _segmentedLog, False),
-    (["pt1_seg.nii.gz"], "ok", ["pt1/pt1_seg.nii.gz"], "pt1", "ModelB", _segmentedLog, False),
-    (["pt1_seg.nii.gz"], "ok", ["pt1/pt1_seg.nii.gz"], "pt1", "ModelA", _noTaskLog, False),
-], ids=["segmented", "files deleted", "run failed", "no files recorded", "other patient",
-        "other AI model", "no task log"])
-def test_isSegmented(analysisDir, outputFiles, status, recorded, patientId, aiModel, makeTaskLog, expected):
-    _writeOutputs(analysisDir, outputFiles)
-    taskLog = makeTaskLog(analysisDir, status, recorded)
-    assert logs.isSegmented(analysisDir, taskLog, patientId, aiModel) == expected
-
-
-# Generate summary
-
-def test_generateSummary(analysisDir):
-    taskLog, runIndex = _startRun(analysisDir, "segment")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt1", "segment",
-                      {"status": "ok", "files": ["pt1/pt1_seg.nii.gz", "pt1/pt1_extra.dcm"],
-                       "labels": {"*_seg.*": {1: "Parotid_L", 2: "Parotid_R"}}}, key="ModelA")
-    logs.recordResult(analysisDir, taskLog, runIndex, "pt2", "segment",
-                      {"status": "error", "message": "GPU out of memory"}, key="ModelA")
-    path = logs.generateSummary(analysisDir)
-
-    assert path == str(analysisDir / logs.SUMMARY_NAME)
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    assert [(r["patient_id"], r["file"], r["label"], r["structure"], r["status"]) for r in rows] == [
-        ("pt1", "pt1/pt1_seg.nii.gz", "1", "Parotid_L", "ok"),
-        ("pt1", "pt1/pt1_seg.nii.gz", "2", "Parotid_R", "ok"),
-        ("pt1", "pt1/pt1_extra.dcm", "", "", "ok"),
-        ("pt2", "", "", "", "error"),
+    assert _errorLines(taskLog) == [
+        "[WARNING] pt2: Structure 'Parotids' matches 2 structures",
+        "[WARNING] pt3: Low dose",
+        "[ERROR] pt3: Missing structure(s): Parotids",
     ]
-    assert rows[3]["message"] == "GPU out of memory"
-    assert all(r["ai_model"] == "ModelA" and r["run"] == "0" for r in rows)
+
+
+def test_runWarningsInErrorLogOnly(analysisDir):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
+    taskLog.recordRunWarnings(["Plan CSV has no row for pt9"])
+    assert _errorLines(taskLog) == ["[WARNING] (run): Plan CSV has no row for pt9"]
+    assert "warnings" not in _read(taskLog.path)
+
+
+def test_outputsRelativeToOutputFolder(analysisDir):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
+    taskLog.addOutputs([taskLog.resultsDir / "ntcp.csv", taskLog.resultsDir / "ntcp.csv"])
+    assert _read(taskLog.path)["outputs"] == [f"results/{taskLog.runId}/ntcp.csv"]
+
+
+def test_updateAddsSectionsButNotReserved(analysisDir):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
+    taskLog.update(records={"in_file": 10})
+    assert _read(taskLog.path)["records"] == {"in_file": 10}
+    with pytest.raises(ValueError, match="patients"):
+        taskLog.update(patients={})
+
+
+# Ending a run makes its task log read-only
+
+@pytest.mark.parametrize("status", [logs.FINISHED, logs.STOPPED, logs.FAILED])
+def test_endedRunIsReadOnly(analysisDir, status):
+    taskLog = logs.TaskLog.start(analysisDir, "model")
+    taskLog.finish(status)
+
+    data = _read(taskLog.path)
+    assert data["status"] == status and data["ended"] is not None
+    assert not os.access(taskLog.path, os.W_OK)
+    with pytest.raises(RuntimeError, match="has ended"):
+        taskLog.recordPatient("pt1")
+
+
+# Resuming: same settings hash, a chain of logs, earlier patients skipped
+
+def test_resumeChain(analysisDir):
+    first = logs.TaskLog.start(analysisDir, "model")
+    first.recordPatient("pt1")
+    first.recordError("pt2", "No dose found in plan.")
+    first.finish(logs.STOPPED)
+
+    second = logs.TaskLog.start(analysisDir, "model", resume=True)
+    assert second.path.name == f"task_log_resume_{second.runId}.yaml"
+    assert _read(second.path)["resumes_from"] == first.path.name
+    assert second.donePatients() == {"pt1", "pt2"}       # failed patients are skipped too
+    second.recordPatient("pt3")
+    second.finish(logs.STOPPED)
+    assert set(_read(second.path)["patients"]) == {"pt3"}   # earlier patients stay in the earlier log
+
+    third = logs.TaskLog.start(analysisDir, "model", resume=True)
+    assert [path.name for path, _ in third.chain()] == [first.path.name, second.path.name, third.path.name]
+    assert third.chainPatients() == {"pt1": {"status": "OK"}, "pt2": {"status": "Skipping. Encountered error."},
+                                     "pt3": {"status": "OK"}}
+
+
+def test_resumeContinuesSameTaskOnly(analysisDir):
+    model = logs.TaskLog.start(analysisDir, "model")
+    model.finish(logs.STOPPED)
+    segment = logs.TaskLog.start(analysisDir, "segment")
+    segment.finish(logs.FINISHED)
+
+    resumed = logs.TaskLog.start(analysisDir, "model", resume=True)
+    assert _read(resumed.path)["resumes_from"] == model.path.name
+
+
+def test_resumeRefusedWhenSettingsChanged(analysisDir):
+    logs.TaskLog.start(analysisDir, "model").finish(logs.STOPPED)
+    writeYaml(analysisDir / "analysis.yaml", _settings(compute__device="gpu"))
+    with pytest.raises(ValueError, match="settings or input files changed"):
+        logs.TaskLog.start(analysisDir, "model", resume=True)
+
+
+def test_resumeRefusedWhenInputCsvChanged(analysisDir, tmp_path):
+    predictorsCsv = tmp_path / "predictors.csv"
+    predictorsCsv.write_text("ID,concurrentChemo\npt1,1\n")
+    writeYaml(analysisDir / "analysis.yaml", _settings(input__predictors_csv=str(predictorsCsv)))
+    logs.TaskLog.start(analysisDir, "model").finish(logs.STOPPED)
+
+    predictorsCsv.write_text("ID,concurrentChemo\npt1,0\n")
+    with pytest.raises(ValueError, match="settings or input files changed"):
+        logs.TaskLog.start(analysisDir, "model", resume=True)
+
+
+def test_resumeRefusedAfterFinishedRun(analysisDir):
+    logs.TaskLog.start(analysisDir, "model").finish(logs.FINISHED)
+    with pytest.raises(ValueError, match="finished; there is nothing to resume"):
+        logs.TaskLog.start(analysisDir, "model", resume=True)
+
+
+def test_resumeWithNoEarlierRun(analysisDir):
+    with pytest.raises(ValueError, match="No earlier model run to resume"):
+        logs.TaskLog.start(analysisDir, "model", resume=True)
+
+
+def test_crashedRunEndedAtResume(analysisDir):
+    crashed = logs.TaskLog.start(analysisDir, "model")       # never finished
+    crashed.recordPatient("pt1")
+
+    resumed = logs.TaskLog.start(analysisDir, "model", resume=True)
+
+    assert _read(crashed.path)["status"] == logs.CRASHED
+    assert not os.access(crashed.path, os.W_OK)
+    assert resumed.donePatients() == {"pt1"}
+
+
+def test_resumableRun(analysisDir):
+    assert logs.resumableRun(analysisDir, "model") is None
+    stopped = logs.TaskLog.start(analysisDir, "model")
+    stopped.finish(logs.STOPPED)
+    assert logs.resumableRun(analysisDir, "model")[0] == stopped.path
+    assert logs.resumableRun(analysisDir, "model", _settings(compute__device="gpu")) is None
 
 
 # Provenance
@@ -222,9 +231,9 @@ def _fakeGit(validateDir):
 def test_softwareProvenanceRecordsCommits(analysisDir, monkeypatch):
     monkeypatch.setattr(logs, "_run", _fakeGit(Path(logs.__file__).resolve().parent))
 
-    taskLog, _ = _startRun(analysisDir)
+    taskLog = logs.TaskLog.start(analysisDir, "model")
 
-    provenance = taskLog["runs"][0]["provenance"]
+    provenance = _read(taskLog.path)["provenance"]
     assert provenance["validate_commit"] == "v" * 40
     assert provenance["validate_user_modified"] is True
     assert provenance["pycerr_commit"] == "p" * 40

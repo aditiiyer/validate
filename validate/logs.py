@@ -1,28 +1,43 @@
-"""Maintain the logs of an analysis.
+"""Maintain the logs of an analysis, in <output folder>/analysis/task_logs/.
 
-1. Error log: Text file recording per-patient errors only (one line each), one per invocation.
+1. Task log: one per run, written only by the tool, made read-only when the run ends (finished,
+   stopped or failed), or when a resume finds the run crashed (still "running").
+   task_log_<run id>.yaml for a new run; task_log_resume_<run id>.yaml for a run that resumes an
+   interrupted one. A resumed run holds only its own patients; earlier ones stay in the log it
+   resumes, named by resumes_from, so the logs form a chain::
 
-2. Task log: task_log.yaml in the analysis directory, written only by the tool.
-   Holds one settings hash per tab (decides whether that tab's runs may resume),
-   one entry per invocation with the tab that ran, its provenance ID, software
-   commits and hardware, and per-patient results::
-
+       run_id: 20261216_143205
+       task: model                      # segment | model | derive, or a GUI's own
+       status: finished                 # running | finished | stopped | failed | crashed
+       started: 2026-12-16T14:32:05
+       ended: 2026-12-16T14:40:11
+       resumes_from: null               # file name of the log this run resumes
+       settings: {...}                  # analysis.yaml when the run started
+       settings_hash: <SHA-256>         # core.analysis.settingsHash
+       input_files: {<section.key>: <SHA-256>}
+       provenance_id: <SHA-256>
+       provenance: {...}
+       hardware: {...}
+       error_log: error_log_<run id>.txt
+       results_dir: results/<run id>
        patients:
-         pt001:
-           segment: {<AI model>: {status, run, files, labels, warnings}}
-           ntcp:    {status, value | message, run, warnings}
+         pt001: {status: OK, files: [...]}
+       outputs: [results/<run id>/...]
 
-   Results recorded to the task log are tied to the chosen settings. Modifying
-   the settings clears associated results from the task log (after you confirm),
-   so the two always match. Output files are kept until the tab is re-run.
+   Each patient's status is STATUS_OK, STATUS_WARNING or STATUS_ERROR. The warnings and errors
+   themselves are in the error log. A patient interrupted by Abort isn't recorded. A resumed run
+   skips every patient recorded in its chain, and runs the rest.
+
+2. Error log: error_log_<run id>.txt, one line per error or warning.
+
+Paths in a task log are relative to the output folder.
 """
 
-import csv
-import fnmatch
 import hashlib
 import json
 import os
 import platform
+import stat
 import subprocess
 import sys
 import warnings
@@ -32,253 +47,356 @@ from pathlib import Path
 
 import yaml
 
-from validate.core.analysis import tabSettings
+from validate.core import analysis
 
-LOG_DIR_NAME = "_autoseg_logs"
+TASK_LOGS_DIR = "task_logs"
+RESULTS_DIR = "results"
+TASK_LOG_PREFIX = "task_log_"
+RESUME_PREFIX = "task_log_resume_"
+ERROR_LOG_PREFIX = "error_log_"
+# Single task log of validate 0.7 and earlier; no longer written
 TASK_LOG_NAME = "task_log.yaml"
-SUMMARY_NAME = "segment_summary.csv"
 
-TABS = ("segment", "model")
-# The section of each patient's entry holding a tab's results
-TAB_SECTIONS = {"segment": "segment", "model": "ntcp"}
-# Key under a patient's "segment" section listing the structures the Model tab
-# derived and exported: {"status", "files": {structName: file}, "message" (on error), "run"}
-DERIVED_KEY = "derived"
-SUMMARY_COLUMNS = ["patient_id", "ai_model", "status", "run", "file", "label", "structure", "message"]
+STATUS_OK = "OK"
+STATUS_WARNING = "Encountered warning"
+STATUS_ERROR = "Skipping. Encountered error."
+
+RUNNING, FINISHED, STOPPED, FAILED, CRASHED = "running", "finished", "stopped", "failed", "crashed"
+RUN_END_STATUSES = (FINISHED, STOPPED, FAILED)
 
 
-def logDir(analysisDir):
-    d = Path(analysisDir) / LOG_DIR_NAME
+def taskLogsDir(analysisDir):
+    """<analysisDir>/task_logs/, created if needed."""
+    d = Path(analysisDir) / TASK_LOGS_DIR
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-class ErrorLog:
-    """Per-invocation failure log: one line per per-patient error, nothing else."""
+def outputDir(analysisDir):
+    """The output folder: the folder holding analysis/ and results/."""
+    return Path(analysisDir).resolve().parent
 
-    def __init__(self, analysisDir):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.path = logDir(analysisDir) / f"error_log_{timestamp}.txt"
-        self._file = open(self.path, "w")
+
+def resultsDir(analysisDir, runId):
+    """<output folder>/results/<run id>/."""
+    return outputDir(analysisDir) / RESULTS_DIR / runId
+
+
+def newRunId(analysisDir):
+    """A run ID: the start time (YYYYMMDD_HHMMSS), with _2, _3, ... added if a run in
+    analysisDir already has that ID."""
+    base = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder = taskLogsDir(analysisDir)
+    runId, n = base, 1
+    while any((folder / name).exists() for name in (f"{TASK_LOG_PREFIX}{runId}.yaml",
+                                                     f"{RESUME_PREFIX}{runId}.yaml",
+                                                     f"{ERROR_LOG_PREFIX}{runId}.txt")):
+        n += 1
+        runId = f"{base}_{n}"
+    return runId
+
+
+class ErrorLog:
+    """A run's error log: one line per error or warning."""
+
+    def __init__(self, analysisDir, runId=None):
+        """Open <analysisDir>/task_logs/error_log_<run id>.txt (a new run ID if none is given)."""
+        self.runId = runId or newRunId(analysisDir)
+        self.path = taskLogsDir(analysisDir) / f"{ERROR_LOG_PREFIX}{self.runId}.txt"
+        self._file = open(self.path, "a")
 
     def error(self, patientId, message):
+        self._write("ERROR", patientId, message)
+
+    def warning(self, patientId, message):
+        self._write("WARNING", patientId, message)
+
+    def _write(self, level, patientId, message):
         oneLine = " ".join(str(message).split())
-        self._file.write(f"[ERROR] {patientId}: {oneLine}\n")
+        self._file.write(f"[{level}] {patientId}: {oneLine}\n")
         self._file.flush()
 
     def close(self):
-        self._file.close()
+        if not self._file.closed:
+            self._file.close()
 
 
 #============================================
-# Task log (task_log.yaml)
+# Task log
 #============================================
-class SettingsChangedError(ValueError):
-    """A tab's settings changed since its results in task_log.yaml were made.
-    Its results can be cleared (clearResults) so the tab can run again."""
+class TaskLog:
+    """One run's task log (see the module docstring). Start a run with TaskLog.start."""
 
-    def __init__(self, tab, path):
-        self.tab = tab
-        super().__init__(f"The {tab} settings changed since the {tab} results in {path} were made. "
-                         f"Clear the {tab} results to run with the new settings.")
+    def __init__(self, analysisDir, path, data, errorLog):
+        self.analysisDir = str(analysisDir)
+        self.path = Path(path)
+        self.data = data
+        self.errorLog = errorLog
+
+    @classmethod
+    def start(cls, analysisDir, task, settings=None, details=None, device="cpu", resume=False, errorLog=None):
+        """Check the settings and open a new task log (and error log) for a run.
+
+        Args:
+            analysisDir (str): <output folder>/analysis.
+            task (str): what runs, e.g. "segment", "model", "derive" or a GUI's own task; a resume
+                continues the last run of the same task.
+            settings (dict or None): the run's settings; None reads analysisDir's analysis.yaml.
+            details (dict or None): task-specific provenance added to the software provenance
+                (see modelFileProvenance, aiModelProvenance).
+            device (str): "cpu" or "gpu"; the GPU used is recorded with the hardware.
+            resume (bool): continue the last run of this task, which must not have finished and must
+                have the same settings hash. Its patients are skipped (see donePatients).
+            errorLog (ErrorLog or None): the error log to use, whose run ID the run takes; None opens
+                error_log_<run id>.txt.
+
+        Returns:
+            TaskLog
+
+        Raises:
+            ValueError: the settings are incomplete or invalid, or the run can't be resumed.
+        """
+        if settings is None:
+            settings = analysis.readSettings(analysisDir)
+        analysis.checkSettings(settings)
+        currentHash = analysis.settingsHash(settings)
+
+        resumesFrom = None
+        if resume:
+            previous = lastRun(analysisDir, task)
+            if previous is None:
+                raise ValueError(f"No earlier {task} run to resume.")
+            previousPath, previousLog = previous
+            if previousLog["status"] == RUNNING:
+                _endCrashedRun(previousPath, previousLog)
+            if previousLog["status"] == FINISHED:
+                raise ValueError(f"The last {task} run ({previousLog['run_id']}) finished; "
+                                 f"there is nothing to resume.")
+            if previousLog["settings_hash"] != currentHash:
+                raise ValueError(f"The settings or input files changed since run {previousLog['run_id']}; "
+                                 f"start a new run instead.")
+            resumesFrom = previousPath.name
+
+        runId = errorLog.runId if errorLog is not None else newRunId(analysisDir)
+        prefix = RESUME_PREFIX if resume else TASK_LOG_PREFIX
+        path = taskLogsDir(analysisDir) / f"{prefix}{runId}.yaml"
+        errorLog = errorLog or ErrorLog(analysisDir, runId)
+        provenance = {**_provenance(), **(details or {})}
+        outDir = outputDir(analysisDir)
+        data = {
+            "run_id": runId,
+            "task": task,
+            "status": RUNNING,
+            "started": _now(),
+            "ended": None,
+            "resumes_from": resumesFrom,
+            "settings": settings,
+            "settings_hash": currentHash,
+            "input_files": analysis.inputFileHashes(settings),
+            "provenance_id": _sha256(_canonical({"settings_hash": currentHash, **provenance})),
+            "provenance": provenance,
+            "hardware": _hardware(device),
+            "error_log": os.path.relpath(errorLog.path, path.parent),
+            "results_dir": os.path.relpath(resultsDir(analysisDir, runId), outDir),
+            "patients": {},
+            "outputs": [],
+        }
+        taskLog = cls(analysisDir, path, data, errorLog)
+        taskLog._write()
+        return taskLog
+
+    @property
+    def runId(self):
+        return self.data["run_id"]
+
+    @property
+    def resultsDir(self):
+        """<output folder>/results/<run id>/ (not created)."""
+        return resultsDir(self.analysisDir, self.runId)
+
+    def relativePath(self, path):
+        """path relative to the output folder, as task logs record paths."""
+        return Path(os.path.relpath(Path(path).resolve(), outputDir(self.analysisDir))).as_posix()
+
+    # Recording
+
+    def recordPatient(self, patientId, warningMessages=(), **results):
+        """Record a patient that ran: STATUS_OK, or STATUS_WARNING if there were warnings (written to
+        the error log). results are added to the patient's entry (e.g. files=[...])."""
+        for message in warningMessages:
+            self.errorLog.warning(patientId, message)
+        status = STATUS_WARNING if warningMessages else STATUS_OK
+        self.data["patients"][patientId] = {"status": status, **results}
+        self._write()
+
+    def recordError(self, patientId, messages, warningMessages=(), **results):
+        """Record a patient that failed: STATUS_ERROR; the errors (a message or a list) and any
+        warnings go to the error log."""
+        for warningMessage in warningMessages:
+            self.errorLog.warning(patientId, warningMessage)
+        for message in [messages] if isinstance(messages, str) else messages:
+            self.errorLog.error(patientId, message)
+        self.data["patients"][patientId] = {"status": STATUS_ERROR, **results}
+        self._write()
+
+    def recordRunWarnings(self, warningMessages):
+        """Write run-level warnings (not about one patient) to the error log."""
+        for message in warningMessages:
+            self.errorLog.warning("(run)", message)
+
+    def addOutputs(self, paths):
+        """Add files the run wrote (any path; recorded relative to the output folder)."""
+        for path in paths:
+            relPath = self.relativePath(path)
+            if relPath not in self.data["outputs"]:
+                self.data["outputs"].append(relPath)
+        self._write()
+
+    def update(self, **sections):
+        """Add or replace top-level sections, e.g. a GUI's own run details."""
+        reserved = set(sections) & {"run_id", "task", "status", "started", "ended", "resumes_from",
+                                    "settings", "settings_hash", "patients", "outputs"}
+        if reserved:
+            raise ValueError(f"Use the TaskLog methods to change: {', '.join(sorted(reserved))}.")
+        self.data.update(sections)
+        self._write()
+
+    def finish(self, status=FINISHED):
+        """End the run (FINISHED, STOPPED or FAILED), close the error log and make the task log
+        read-only."""
+        if status not in RUN_END_STATUSES:
+            raise ValueError(f"status must be one of {list(RUN_END_STATUSES)}, got {status!r}.")
+        self.data["status"] = status
+        self.data["ended"] = _now()
+        self._write()
+        _makeReadOnly(self.path)
+        self.errorLog.close()
+
+    # The chain of resumed runs
+
+    def chain(self):
+        """[(path, task log)] from the first run of the chain to this one."""
+        return runChain(self.analysisDir, self.path)
+
+    def chainPatients(self):
+        """{patientId: entry} recorded along the chain; a later run's entry replaces an earlier one."""
+        patients = {}
+        for _, log in self.chain():
+            patients.update(log.get("patients") or {})
+        return patients
+
+    def donePatients(self):
+        """Patients recorded along the chain, whatever their status; a resumed run skips them."""
+        return set(self.chainPatients())
+
+    def _write(self):
+        if self.data["status"] != RUNNING and self.path.exists() and not os.access(self.path, os.W_OK):
+            raise RuntimeError(f"{self.path.name} is closed; run {self.runId} has ended.")
+        _writeYaml(self.path, self.data)
 
 
-def settingsHashes(settingsPath):
-    """{tab: SHA-256 of the settings that tab's results depend on (core.analysis.tabSettings)},
-    in canonical form, so formatting, key order and comments don't change them."""
-    with open(settingsPath, "r") as f:
-        settings = yaml.safe_load(f)
-    return {tab: _sha256(_canonical(tabSettings(settings, tab))) for tab in TABS}
-
-
-def readTaskLog(analysisDir):
-    """Return the task log in analysisDir, or None if there is none yet.
+def readTaskLog(path):
+    """Return the task log at path.
 
     Raises:
-        ValueError: task_log.yaml can't be read, isn't a task log, or was
-            written by an earlier version of validate.
+        ValueError: it can't be read or isn't a task log.
     """
-    path = Path(analysisDir) / TASK_LOG_NAME
-    if not path.exists():
-        return None
+    path = Path(path)
     try:
         with open(path, "r") as f:
             taskLog = yaml.safe_load(f)
     except yaml.YAMLError as exc:
         raise ValueError(f"{path} can't be read as YAML: {exc}") from None
-    if not isinstance(taskLog, dict) or not {"settings_hash", "runs", "patients"} <= taskLog.keys():
-        raise ValueError(f"{path} is empty or isn't a validate task log. It may have been "
-                         f"edited or damaged; restore it, or move it aside to start a new "
-                         f"task log in this folder.")
-    if not isinstance(taskLog["settings_hash"], dict):
-        raise ValueError(f"{path} was written by an earlier version of validate; "
-                         f"move it aside to start a new task log in this folder.")
+    if not isinstance(taskLog, dict) or not {"run_id", "task", "status", "patients"} <= taskLog.keys():
+        raise ValueError(f"{path} is empty or isn't a validate task log. It may have been edited or "
+                         f"damaged; restore it, or move it out of {TASK_LOGS_DIR}/.")
     return taskLog
 
 
-def startRun(analysisDir, settingsPath, tab, errorLogPath=None, details=None):
-    """Open task_log.yaml for a new invocation of a tab.
+def taskLogs(analysisDir, task=None):
+    """[(path, task log)] in analysisDir's task_logs/, oldest run first; only task's if given."""
+    folder = Path(analysisDir) / TASK_LOGS_DIR
+    found = []
+    for path in folder.glob(f"{TASK_LOG_PREFIX}*.yaml"):
+        log = readTaskLog(path)
+        if task is None or log["task"] == task:
+            found.append((path, log))
+    return sorted(found, key=lambda item: _runIdKey(item[1]["run_id"]))
 
-    Creates task_log.yaml, or resumes it if the tab's settings hash matches the
-    current settings (or the tab hasn't run yet). Appends this invocation's tab,
-    provenance, device, hardware and error log file.
 
-    Args:
-        analysisDir (str): analysis folder holding task_log.yaml.
-        settingsPath (str): path to the analysis settings file.
-        tab (str): "segment" or "model".
-        errorLogPath (str or None): this invocation's error log; recorded
-            relative to analysisDir.
-        details (dict or None): tab-specific provenance added to the software
-            provenance (see modelFileProvenance, aiModelProvenance).
+def lastRun(analysisDir, task):
+    """(path, task log) of task's latest run, or None."""
+    runs = taskLogs(analysisDir, task)
+    return runs[-1] if runs else None
 
-    Returns:
-        (taskLog, runIndex): the task log dict and this invocation's index in taskLog["runs"].
 
-    Raises:
-        SettingsChangedError: the tab's settings changed since its results were made.
-        ValueError: task_log.yaml exists but can't be read or isn't a task log.
-    """
-    currentHash = settingsHashes(settingsPath)[tab]
-    taskLog = readTaskLog(analysisDir)
-    if taskLog is None:
-        taskLog = {"settings_hash": {t: None for t in TABS}, "runs": [], "patients": {}}
-    recordedHash = taskLog["settings_hash"].get(tab)
-    if recordedHash is not None and recordedHash != currentHash:
-        raise SettingsChangedError(tab, Path(analysisDir) / TASK_LOG_NAME)
-    taskLog["settings_hash"][tab] = currentHash
+def resumableRun(analysisDir, task, settings=None):
+    """(path, task log) of task's latest run if it can be resumed with settings (None reads
+    analysis.yaml): it didn't finish, and its settings hash matches. Else None."""
+    previous = lastRun(analysisDir, task)
+    if previous is None or previous[1]["status"] == FINISHED:
+        return None
+    if settings is None:
+        settings = analysis.readSettings(analysisDir)
+    return previous if previous[1]["settings_hash"] == analysis.settingsHash(settings) else None
 
-    with open(settingsPath, "r") as f:
-        device = ((yaml.safe_load(f) or {}).get("compute") or {}).get("device", "cpu")
-    provenance = {**_provenance(), **(details or {})}
-    taskLog["runs"].append({
-        "tab": tab,
-        "started": _now(),
-        "finished": None,
-        "provenance_id": _sha256(_canonical({"settings_hash": currentHash, **provenance})),
-        "provenance": provenance,
-        "device": device,
-        "hardware": _hardware(device if tab == "segment" else "cpu"),
-        "error_log": os.path.relpath(errorLogPath, analysisDir) if errorLogPath else None,
-    })
-    writeTaskLog(analysisDir, taskLog)
-    return taskLog, len(taskLog["runs"]) - 1
+
+def runChain(analysisDir, path):
+    """[(path, task log)] from the first run of path's chain (following resumes_from) to path."""
+    folder = Path(analysisDir) / TASK_LOGS_DIR
+    chain = []
+    seen = set()
+    while path is not None:
+        path = Path(path)
+        if path.name in seen:
+            raise ValueError(f"{path.name}'s resumes_from chain loops.")
+        seen.add(path.name)
+        if not path.exists():
+            raise ValueError(f"{path.name}, named in the resumes_from chain, is missing from {folder}.")
+        log = readTaskLog(path)
+        chain.append((path, log))
+        path = folder / log["resumes_from"] if log.get("resumes_from") else None
+    return chain[::-1]
+
+
+def _endCrashedRun(path, taskLog):
+    """Mark a run still "running" as crashed and make its log read-only."""
+    os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR)
+    taskLog["status"] = CRASHED
+    _writeYaml(path, taskLog)
+    _makeReadOnly(path)
+
+
+def _makeReadOnly(path):
+    mode = os.stat(path).st_mode
+    os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _runIdKey(runId):
+    """Sort key for run IDs: start time, then the _2, _3 ... suffix."""
+    parts = str(runId).split("_")
+    return (parts[0], parts[1] if len(parts) > 1 else "", int(parts[2]) if len(parts) > 2 else 1)
+
+
+def _writeYaml(path, data):
+    """Write data to path atomically (temporary file, then rename)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmpPath = path.with_name(path.name + ".tmp")
+    with open(tmpPath, "w") as f:
+        yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
+    os.replace(tmpPath, path)
 
 
 def clearResults(analysisDir, tab):
-    """Remove a tab's results from every patient in task_log.yaml and forget its
-    settings hash, so the tab can run with new settings. Runs (provenance) are kept.
-
-    Returns:
-        dict or None: the updated task log, or None if there is none.
-    """
-    taskLog = readTaskLog(analysisDir)
-    if taskLog is None:
-        return None
-    section = TAB_SECTIONS[tab]
-    for patientId in list(taskLog["patients"]):
-        entry = taskLog["patients"][patientId]
-        entry.pop(section, None)
-        if tab == "model":
-            # Derived exports are listed under segment but made by the Model tab
-            (entry.get("segment") or {}).pop(DERIVED_KEY, None)
-            if entry.get("segment") == {}:
-                del entry["segment"]
-        if not entry:
-            del taskLog["patients"][patientId]
-    taskLog["settings_hash"][tab] = None
-    writeTaskLog(analysisDir, taskLog)
-    return taskLog
-
-
-def recordResult(analysisDir, taskLog, runIndex, patientId, section, result, key=None,
-                 warningMessages=None):
-    """Store one patient's result and write task_log.yaml.
-
-    The result is stored under taskLog["patients"][patientId][section], or
-    [section][key] when key is given (e.g. the AI model's name under "segment"),
-    with the run that made it and any warnings.
-    """
-    result = {**result, "run": runIndex}
-    if warningMessages:
-        result["warnings"] = list(warningMessages)
-    entry = taskLog["patients"].setdefault(patientId, {})
-    if key is None:
-        entry[section] = result
-    else:
-        entry.setdefault(section, {})[key] = result
-    writeTaskLog(analysisDir, taskLog)
-
-
-def isSegmented(analysisDir, taskLog, patientId, aiModel):
-    """True if aiModel ran successfully for patientId and all its recorded output
-    files (relative to analysisDir) still exist."""
-    patient = ((taskLog or {}).get("patients") or {}).get(patientId) or {}
-    result = (patient.get("segment") or {}).get(aiModel) or {}
-    files = result.get("files") or []
-    return (result.get("status") == "ok" and bool(files)
-            and all((Path(analysisDir) / f).exists() for f in files))
-
-
-def generateSummary(analysisDir):
-    """Write segment_summary.csv in analysisDir from the task log's segment results:
-    one row per patient, AI model, output file and label.
-
-    Returns:
-        str: path to the CSV.
-
-    Raises:
-        FileNotFoundError: there is no task log in analysisDir yet.
-    """
-    taskLog = readTaskLog(analysisDir)
-    if taskLog is None:
-        raise FileNotFoundError(f"No {TASK_LOG_NAME} in {analysisDir}; run Segment first.")
-    rows = []
-    for patientId, patient in taskLog["patients"].items():
-        for aiModel, result in (patient.get("segment") or {}).items():
-            if aiModel == DERIVED_KEY:
-                base = {"patient_id": patientId, "ai_model": DERIVED_KEY, "status": result.get("status"),
-                        "run": result.get("run"), "message": result.get("message")}
-                files = result.get("files") or {}
-                if not files:
-                    rows.append(base)
-                for structName, file in files.items():
-                    rows.append({**base, "file": file, "structure": structName})
-                continue
-            base = {"patient_id": patientId, "ai_model": aiModel, "status": result.get("status"),
-                    "run": result.get("run"), "message": result.get("message")}
-            files = result.get("files") or []
-            if not files:
-                rows.append(base)
-            for file in files:
-                fileLabels = [(label, name) for pattern, labels in (result.get("labels") or {}).items()
-                              if fnmatch.fnmatch(Path(file).name, pattern)
-                              for label, name in labels.items()]
-                if not fileLabels:
-                    rows.append({**base, "file": file})
-                for label, name in fileLabels:
-                    rows.append({**base, "file": file, "label": label, "structure": name})
-
-    path = Path(analysisDir) / SUMMARY_NAME
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
-    return str(path)
-
-
-def recordRunWarnings(analysisDir, taskLog, runIndex, warningMessages):
-    """Store run-level warnings (e.g. from building the DataCapsule) under this
-    invocation's entry and write task_log.yaml."""
-    if warningMessages:
-        taskLog["runs"][runIndex]["warnings"] = list(warningMessages)
-        writeTaskLog(analysisDir, taskLog)
+    """Does nothing: each run has its own task log. Kept until the GUIs no longer call it."""
+    return None
 
 
 @contextmanager
 def collectWarnings():
     """Collect the messages of UserWarnings raised inside the block, without
-    printing them, so they can be written to task_log.yaml.
+    printing them, so they can be written to the error log.
 
     Usage::
 
@@ -294,22 +412,6 @@ def collectWarnings():
         text = str(w.message)
         if issubclass(w.category, UserWarning) and text not in messages:
             messages.append(text)
-
-
-def finishRun(analysisDir, taskLog, runIndex):
-    """Mark this invocation as finished and write task_log.yaml."""
-    taskLog["runs"][runIndex]["finished"] = _now()
-    writeTaskLog(analysisDir, taskLog)
-
-
-def writeTaskLog(analysisDir, taskLog):
-    """Write task_log.yaml atomically (temporary file, then rename)."""
-    path = Path(analysisDir) / TASK_LOG_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmpPath = path.with_name(path.name + ".tmp")
-    with open(tmpPath, "w") as f:
-        yaml.safe_dump(taskLog, f, sort_keys=False)
-    os.replace(tmpPath, path)
 
 
 #============================================

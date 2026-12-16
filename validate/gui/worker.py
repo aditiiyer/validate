@@ -116,7 +116,7 @@ class RunWorker(QThread):
 
     def abort(self):
         """Stop the run now: kill its processes (AI model inference). The patient
-        being run is recorded as aborted, and the run stops there."""
+        being run isn't recorded, and the run stops there."""
         self._stopRequested = True
         self.aborted = True
         _abortThread(self)
@@ -149,17 +149,6 @@ class RunWorker(QThread):
 class SegmentWorker(RunWorker):
     """Runs selected AI models (run.applyAutoSegToCohort)."""
 
-    def __init__(self, analysisDir, overwrite=False, parent=None):
-        """Set up a Segment run.
-
-        Args:
-            analysisDir (str): Analysis folder holding analysis.yaml; receives the logs and outputs.
-            overwrite (bool): If True, run the AI models again for patients that already have outputs.
-            parent (QObject, optional): Qt parent.
-        """
-        super().__init__(analysisDir, parent)
-        self.overwrite = overwrite
-
     def _run(self, errorLog):
         """Run the AI models over the cohort.
 
@@ -167,13 +156,12 @@ class SegmentWorker(RunWorker):
             errorLog (validate.logs.ErrorLog): Error log for this run.
 
         Returns:
-            dict: {patientId: {aiModel: "ok" | "ok (cached)" | "error: <message>"}}.
+            dict: {patientId: {aiModel: "ok" | "error: <message>"}}.
         """
         return applyAutoSegToCohort(
             self.analysisDir, errorLog,
             progressCallback=lambda done, total, pid: self.progress.emit(done, total, pid),
             stageCallback=lambda msg: self.stage.emit(msg),
-            overwrite=self.overwrite,
             shouldStop=lambda: self._stopRequested, isAborted=lambda: self.aborted)
 
 

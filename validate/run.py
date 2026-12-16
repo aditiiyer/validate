@@ -1,10 +1,17 @@
 """Run an analysis on every patient in the cohort.
 
-Segment tab: applyAutoSegToCohort runs the AI models in the settings and records their outputs.
-Model tab: applyModelToCohort derives the structures the dosimetric model needs (from the AI
-outputs or classic recipes), then computes NTCP. deriveStructuresForCohort only derives them.
+Segment tab: applyAutoSegToCohort runs the AI models in the settings.
+Model tab: applyModelToCohort derives the structures the dosimetric model needs (classic recipes,
+and recipes using AI model outputs from input.segmentations_dir), then computes NTCP.
+deriveStructuresForCohort only derives them.
+
+Each run has its own task log and error log in <output folder>/analysis/task_logs/ (validate.logs),
+and writes its outputs to <output folder>/results/<run id>/:
+    AIseg/<patient ID>/   AI model outputs and derived-structure exports
+    ntcp.csv              patient_id, ntcp (Model runs)
 """
 
+import csv
 import os
 import shutil
 import warnings
@@ -32,301 +39,446 @@ from validate import logs
 RESULT_COLUMNS = ["patient_id", "ntcp", "status", "message"]
 DERIVE_COLUMNS = ["patient_id", "status", "message"]
 AUTOSEG_SUFFIX = "_autoseg"
+AI_SEG_DIR = "AIseg"
+NTCP_FILE_NAME = "ntcp.csv"
 ABORTED_MESSAGE = "Aborted by user"
+SESSIONS_DIR = "_sessions"
 
-def applyAutoSegToCohort(analysisDir, errorLog, progressCallback=None, stageCallback=None, overwrite=False,
-                         shouldStop=None, isAborted=None):
+
+def applyAutoSegToCohort(analysisDir, errorLog=None, progressCallback=None, stageCallback=None,
+                         shouldStop=None, isAborted=None, resume=False, taskLog=None):
     """Run the AI models in the settings (segment.ai_models) on every patient in the cohort.
 
-    Each model's outputs are written to <analysisDir>/<patientId>/ and recorded in
-    task_log.yaml under the patient's "segment" section: status, output files and
-    labels. A model that already ran for a patient, with its output files still in
-    place, is skipped unless overwrite=True. Structures are derived from the
-    outputs later, by applyModelToCohort.
+    Each model's outputs are written to results/<run id>/AIseg/<patientId>/ and listed in the task
+    log, with the patient's status. Each AI model's labels are recorded once, with its provenance.
 
     Args:
-        analysisDir (str): the analysis folder. Holds the settings file
-            (analysis.FILE_NAME) used to build the DataCapsule, and receives
-            logs, sessions and the AI outputs (<analysisDir>/<patientId>/).
-        errorLog (validate.logs.ErrorLog): error log to write to.
+        analysisDir (str): <output folder>/analysis, holding analysis.yaml.
+        errorLog (validate.logs.ErrorLog): optional error log, whose run ID the run takes; None opens
+            one. Setup errors (before the run starts, with no task log) are written to it too.
         progressCallback (callable): optional f(done, total, patientId) hook,
             invoked once at the start (0, total, None), then after each patient is processed.
         stageCallback (callable): optional f(message) hook for the AI model's stages.
-        overwrite (bool): if True, re-run models that already ran.
         shouldStop (callable): optional f() -> bool, checked before each patient;
             True stops the run there.
         isAborted (callable): optional f() -> bool; True once the run was aborted (its
-            AI model processes killed). The patient being run is recorded as aborted,
-            and no further AI model is run.
+            AI model processes killed). The patient being run isn't recorded, and the run stops.
+        resume (bool): continue the last Segment run (see logs.TaskLog.start); patients it
+            recorded are skipped.
+        taskLog (validate.logs.TaskLog): optional task log started by the caller, who then
+            finishes it; errorLog and resume are then ignored.
 
     Returns:
-        dict: {patientId: {aiModel: "ok"|"ok (cached)"|"error: <message>"}}
+        dict: {patientId: {aiModel: "ok" | "error: <message>"}} for the patients this run processed.
     """
-    settingsPath = os.path.join(analysisDir, analysis.FILE_NAME)
-    with logs.collectWarnings() as capsuleWarnings:
-        try:
-            dataCapsule = buildCapsule(settingsPath, errorLog=errorLog)
+    ownsLog = taskLog is None
+    ownsErrorLog = ownsLog and errorLog is None
+    errorLog = (errorLog or logs.ErrorLog(analysisDir)) if ownsLog else taskLog.errorLog
+    try:
+        settings = analysis.readSettings(analysisDir)
+        analysis.checkSettings(settings)
+        segment = settings.get("segment") or {}
+        installDir = segment.get("install_dir")
+        device = (settings.get("compute") or {}).get("device", "cpu")
+        aiModels = [_useAIModel(name, installDir) for name in segment.get("ai_models") or []]
+        details = {"ai_models": [logs.aiModelProvenance(modelName, installDir,
+                                                        model_registry.getWeightsHash(modelNum))
+                                 for modelNum, modelName in aiModels]}
+        with logs.collectWarnings() as capsuleWarnings:
+            dataCapsule = buildCapsule(os.path.join(analysisDir, analysis.FILE_NAME), errorLog=errorLog)
             if not dataCapsule.patients:
                 _noPatientsError(dataCapsule.cohort_dir)
-            installDir = dataCapsule.ai_install_dir
-            aiModels = [_useAIModel(name, installDir) for name in dataCapsule.ai_models]
-            details = {"ai_models": [logs.aiModelProvenance(modelName, installDir,
-                                                            model_registry.getWeightsHash(modelNum))
-                                     for modelNum, modelName in aiModels]}
-            taskLog, runIndex = logs.startRun(analysisDir, settingsPath, "segment",
-                                              errorLogPath=errorLog.path, details=details)
-        except Exception as exc:
-            errorLog.error("(setup)", str(exc))
-            raise
-    logs.recordRunWarnings(analysisDir, taskLog, runIndex, capsuleWarnings)
+        if ownsLog:
+            taskLog = logs.TaskLog.start(analysisDir, "segment", settings, details=details, device=device,
+                                         resume=resume, errorLog=errorLog)
+    except Exception as exc:
+        _setupFailed(errorLog, exc, ownsErrorLog)
+        raise
+    taskLog.recordRunWarnings(capsuleWarnings)
 
-    results = {}
-    total = len(dataCapsule.patients)
-    if progressCallback:
-        progressCallback(0, total, None)
-
-    # Loop over pts
-    for i, record in enumerate(dataCapsule.patients.values()):
-        if shouldStop and shouldStop():
-            break
-        patientId = record.pt_id
-        # AI outputs; the patient's own folder if analysisDir is the cohort folder
-        outDir = Path(analysisDir) / patientId
-        patientResult = {}
-        for modelNum, modelName in aiModels:
-            if isAborted and isAborted():
-                break
-            if not overwrite and logs.isSegmented(analysisDir, taskLog, patientId, modelName):
-                patientResult[modelName] = "ok (cached)"
-                continue
-            sessionDir = Path(logs.logDir(analysisDir)) / "_sessions" / patientId / modelName
-            with logs.collectWarnings() as modelWarnings:
-                try:
-                    outDir.mkdir(parents=True, exist_ok=True)
-                    before = _fileStamps(outDir)
-                    runAIModel(modelNum, record, str(sessionDir), stageCallback, outputDir=str(outDir),
-                               device=dataCapsule.device)
-                    # The model's outputs: files it added or rewrote in outDir
-                    files = sorted(f for f, stamp in _fileStamps(outDir).items() if before.get(f) != stamp)
-                    if not files:
-                        raise RuntimeError(f"{modelName} wrote no output files.")
-                    result = {"status": "ok",
-                              "files": [os.path.relpath(outDir / f, analysisDir) for f in files],
-                              "labels": _readLabels(modelName, installDir, outDir)}
-                    patientResult[modelName] = "ok"
-                except Exception as exc:
-                    message = _errorMessage(exc, isAborted)
-                    errorLog.error(patientId, f"{modelName}: {message}")
-                    result = {"status": "error", "message": message}
-                    patientResult[modelName] = f"error: {message}"
-                finally:
-                    shutil.rmtree(sessionDir, ignore_errors=True)
-            logs.recordResult(analysisDir, taskLog, runIndex, patientId, "segment", result,
-                              key=modelName, warningMessages=modelWarnings)
-
-        results[patientId] = patientResult
+    def run():
+        results = {}
+        done = taskLog.donePatients()
+        total = len(dataCapsule.patients)
         if progressCallback:
-            progressCallback(i + 1, total, patientId)
+            progressCallback(0, total, None)
+        for i, record in enumerate(dataCapsule.patients.values()):
+            if (shouldStop and shouldStop()) or (isAborted and isAborted()):
+                return results, True
+            patientId = record.pt_id
+            if patientId not in done:
+                patientResult, aborted = _segmentPatient(record, aiModels, installDir, device, analysisDir,
+                                                         taskLog, stageCallback, isAborted)
+                if aborted:
+                    return results, True
+                results[patientId] = patientResult
+            if progressCallback:
+                progressCallback(i + 1, total, patientId)
+        return results, False
 
-    logs.finishRun(analysisDir, taskLog, runIndex)
-    return results
+    return _runAndFinish(run, taskLog, ownsLog)
 
 
-def applyModelToCohort(analysisDir, errorLog, progressCallback=None, shouldStop=None, isAborted=None):
+def _segmentPatient(record, aiModels, installDir, device, analysisDir, taskLog, stageCallback, isAborted):
+    """Run each AI model for one patient and record the patient in the task log.
+
+    Returns:
+        (dict, bool): {aiModel: "ok" | "error: <message>"}, and True if the run was aborted (the
+        patient is then not recorded).
+    """
+    patientId = record.pt_id
+    errorLog = taskLog.errorLog
+    outDir = taskLog.resultsDir / AI_SEG_DIR / patientId
+    patientResult, modelResults, errors, patientWarnings = {}, {}, [], []
+    for modelNum, modelName in aiModels:
+        if isAborted and isAborted():
+            errorLog.error(patientId, f"{modelName}: {ABORTED_MESSAGE}")
+            return patientResult, True
+        sessionDir = Path(analysisDir) / SESSIONS_DIR / patientId / modelName
+        with logs.collectWarnings() as modelWarnings:
+            try:
+                outDir.mkdir(parents=True, exist_ok=True)
+                before = _fileStamps(outDir)
+                runAIModel(modelNum, record, str(sessionDir), stageCallback, outputDir=str(outDir), device=device)
+                # The model's outputs: files it added or rewrote in outDir
+                files = sorted(f for f, stamp in _fileStamps(outDir).items() if before.get(f) != stamp)
+                if not files:
+                    raise RuntimeError(f"{modelName} wrote no output files.")
+                _recordLabels(taskLog, modelName, installDir, outDir)
+                modelResults[modelName] = {"files": [taskLog.relativePath(outDir / f) for f in files]}
+                patientResult[modelName] = "ok"
+            except Exception as exc:
+                if isAborted and isAborted():
+                    errorLog.error(patientId, f"{modelName}: {ABORTED_MESSAGE}")
+                    return patientResult, True
+                errors.append(f"{modelName}: {exc}")
+                modelResults[modelName] = {}
+                patientResult[modelName] = f"error: {exc}"
+            finally:
+                shutil.rmtree(sessionDir, ignore_errors=True)
+        patientWarnings += [f"{modelName}: {message}" for message in modelWarnings]
+        modelResults[modelName] = {"status": (logs.STATUS_ERROR if patientResult[modelName] != "ok"
+                                              else logs.STATUS_WARNING if modelWarnings else logs.STATUS_OK),
+                                   **modelResults[modelName]}
+    if errors:
+        taskLog.recordError(patientId, errors, patientWarnings, ai_models=modelResults)
+    else:
+        taskLog.recordPatient(patientId, patientWarnings, ai_models=modelResults)
+    return patientResult, False
+
+
+def _recordLabels(taskLog, modelName, installDir, outDir):
+    """Record an AI model's output labels ({file pattern: {label: structure name}}) once per run,
+    with its provenance."""
+    entry = next((p for p in taskLog.data["provenance"].get("ai_models") or [] if p["name"] == modelName),
+                 None)
+    if entry is None or "labels" in entry:
+        return
+    entry["labels"] = _readLabels(modelName, installDir, outDir)
+    taskLog.update(provenance=taskLog.data["provenance"])
+
+
+def applyModelToCohort(analysisDir, errorLog=None, progressCallback=None, shouldStop=None, isAborted=None,
+                       resume=False, taskLog=None):
     """Apply a dosimetric model to every patient dataset in the cohort.
 
-    For raw data, each patient's structures are taken from the settings file:
-    "existing" ones by their name in the data, "derive" ones made with their
-    registered recipe (classic recipes first) from the outputs of the AI models
-    Segment ran for that patient. Derived structures are exported to
-    <analysisDir>/<patientId>/ for review, then NTCP is computed.
+    For raw data, each patient's structures are taken from the settings file: "existing" ones by
+    their name in the data, "derive" ones made with their registered recipe, classic recipes first.
+    Recipes that use AI model outputs read them from input.segmentations_dir/<patientId>/
+    (e.g. a Segment run's results/<run id>/AIseg/), with pyCERR. Derived structures are
+    exported to results/<run id>/AIseg/<patientId>/ for review, then NTCP is computed. NTCPs are
+    written to results/<run id>/ntcp.csv; the task log records each patient's status only.
 
     Args:
-        analysisDir (str): the analysis folder. Holds the settings file
-            (analysis.FILE_NAME), which supplies the cohort directory, the
-            dosimetric model, the structures and the CSV inputs.
-        errorLog (validate.logs.ErrorLog): error log to write to.
+        analysisDir (str): <output folder>/analysis, holding analysis.yaml, which supplies the
+            cohort directory, the dosimetric model, the structures and the CSV inputs.
+        errorLog (validate.logs.ErrorLog): optional error log, whose run ID the run takes; None opens
+            one. Setup errors (before the run starts, with no task log) are written to it too.
         progressCallback (callable): optional f(done, total, patientId) hook,
             invoked once at the start (0, total, None), then after each patient is processed.
         shouldStop (callable): optional f() -> bool, checked before each patient;
             True stops the run there.
-        isAborted (callable): optional f() -> bool; True once the run was aborted.
-            A patient that fails after that is recorded as aborted.
+        isAborted (callable): optional f() -> bool; True once the run was aborted. The patient
+            being run isn't recorded, and the run stops.
+        resume (bool): continue the last Model run (see logs.TaskLog.start); patients recorded
+            along its chain are skipped, and their NTCPs read from their runs' ntcp.csv.
+        taskLog (validate.logs.TaskLog): optional task log started by the caller, who then
+            finishes it; errorLog and resume are then ignored.
 
     Returns:
-        pandas.DataFrame with columns: patient_id, ntcp, status, message.
-        status is "ok" or "error"; message holds the exception text on error.
+        pandas.DataFrame with columns: patient_id, ntcp, status, message, one row per patient
+        recorded along the run's chain. status is "ok" or "error"; message holds this run's error
+        text (empty for earlier runs').
     """
-    settingsPath = os.path.join(analysisDir, analysis.FILE_NAME)
+    ownsLog = taskLog is None
+    ownsErrorLog = ownsLog and errorLog is None
+    errorLog = (errorLog or logs.ErrorLog(analysisDir)) if ownsLog else taskLog.errorLog
     try:
-        inputs = _modelInputs(settingsPath)
-        predictorsDf, fromPredictors, patients = inputs.predictorsDf, inputs.fromPredictors, inputs.patients
-        modelFile, patientInfoDf = inputs.modelFile, inputs.patientInfoDf
-        recipes, deriveNames = inputs.recipes, inputs.deriveNames
-        correctionType = getFractionCorrectionType(modelFile)
-
-        taskLog, runIndex = logs.startRun(analysisDir, settingsPath, "model", errorLogPath=errorLog.path,
-                                          details=logs.modelFileProvenance(modelFile))
+        inputs = _modelInputs(os.path.join(analysisDir, analysis.FILE_NAME))
+        correctionType = getFractionCorrectionType(inputs.modelFile)
+        if ownsLog:
+            taskLog = logs.TaskLog.start(analysisDir, "model", details=logs.modelFileProvenance(inputs.modelFile),
+                                         resume=resume, errorLog=errorLog)
     except Exception as exc:
-        errorLog.error("(setup)", str(exc))
+        _setupFailed(errorLog, exc, ownsErrorLog)
         raise
 
-    total = len(patients)
-    if progressCallback:
-        progressCallback(0, total, None)
-    rows = []
-    for i, (patientId, dataDir) in enumerate(patients):
-        if shouldStop and shouldStop():
-            break
-        ntcp = None
-        status = "ok"
-        message = ""
-        derivedFiles = {}   # {structName: exported file, relative to analysisDir}
-        derived = False     # True once the structures are derived
-        with logs.collectWarnings() as patientWarnings:
-            try:
-                if fromPredictors:
-                    # Values are used as given (dose metrics must already be fractionation-corrected);
-                    # blank cells are left out, so they're reported as missing predictors
-                    record = buildPatientRecord(patientId, None, {}, predictorsRow=predictorsDf.loc[patientId])
-                    predictors = {name: val for name, val in record.predictors.items() if val is not None}
-                    ntcp = float(doseModels.runFromPredictors(modelFile, predictors))
-                else:
-                    patientInfo = _row(patientInfoDf, patientId)
-                    record = buildPatientRecord(patientId, dataDir, recipes, planRow=patientInfo,
-                                                predictorsRow=_row(predictorsDf, patientId))
-                    planC, doseNum = deriveModelStructures(record, patientInfo, recipes, deriveNames,
-                                                           analysisDir, taskLog, derivedFiles)
-                    derived = True
-                    if doseNum is None:
-                        raise ValueError("No dose found in plan.")
-                    patientModel = applyStructureNameMap(modelFile, _patientNameMap(record))
-                    _setPatientPredictors(patientModel, record.predictors)
-                    _checkStructuresPresent(planC, getRequiredStructures(patientModel))
-                    fxSize, fxNum = getFractionation(patientInfo)
-                    fSizeIn, fNumIn = getFractionationInputs(fxSize, fxNum, correctionType)
-                    ntcp = float(doseModels.run(patientModel, doseNum, planC, fSizeIn=fSizeIn, fNumIn=fNumIn))
-            except Exception as exc:
-                status = "error"
-                message = _errorMessage(exc, isAborted)
-                errorLog.error(patientId, f"NTCP: {message}")
-
-        rows.append({"patient_id": patientId, "ntcp": ntcp,
-                     "status": status, "message": message})
-        ntcpResult = {"status": status, "value": ntcp} if status == "ok" else {"status": status, "message": message}
-        if deriveNames and not fromPredictors:
-            derivedResult = {"status": "ok"} if derived else {"status": "error", "message": message}
-            logs.recordResult(analysisDir, taskLog, runIndex, patientId, "segment",
-                              {**derivedResult, "files": derivedFiles}, key=logs.DERIVED_KEY)
-        logs.recordResult(analysisDir, taskLog, runIndex, patientId, "ntcp", ntcpResult,
-                          warningMessages=patientWarnings)
-
+    def run():
+        rows = {}
+        done = taskLog.donePatients()
+        total = len(inputs.patients)
         if progressCallback:
-            progressCallback(i + 1, total, patientId)
+            progressCallback(0, total, None)
+        stopped = False
+        for i, (patientId, dataDir) in enumerate(inputs.patients):
+            if (shouldStop and shouldStop()) or (isAborted and isAborted()):
+                stopped = True
+                break
+            if patientId not in done:
+                row = _modelPatient(patientId, dataDir, inputs, correctionType, taskLog, isAborted)
+                if row is None:
+                    stopped = True
+                    break
+                rows[patientId] = row
+            if progressCallback:
+                progressCallback(i + 1, total, patientId)
+        return _chainNtcpRows(taskLog, rows), stopped
 
-    logs.finishRun(analysisDir, taskLog, runIndex)
-    return pd.DataFrame(rows, columns=RESULT_COLUMNS)
+    return _runAndFinish(run, taskLog, ownsLog)
 
 
-def deriveStructuresForCohort(analysisDir, errorLog, progressCallback=None, shouldStop=None, isAborted=None):
+def _modelPatient(patientId, dataDir, inputs, correctionType, taskLog, isAborted):
+    """Derive one patient's structures and compute NTCP, and record the patient.
+
+    Returns:
+        dict: the patient's row (RESULT_COLUMNS), or None if the run was aborted (the patient is
+        then not recorded).
+    """
+    ntcp = None
+    derivedFiles = {}   # {structName: exported file}
+    outDir = taskLog.resultsDir / AI_SEG_DIR / patientId
+    with logs.collectWarnings() as patientWarnings:
+        try:
+            if inputs.fromPredictors:
+                # Values are used as given (dose metrics must already be fractionation-corrected);
+                # blank cells are left out, so they're reported as missing predictors
+                record = buildPatientRecord(patientId, None, {}, predictorsRow=inputs.predictorsDf.loc[patientId])
+                predictors = {name: val for name, val in record.predictors.items() if val is not None}
+                ntcp = float(doseModels.runFromPredictors(inputs.modelFile, predictors))
+            else:
+                patientInfo = _row(inputs.patientInfoDf, patientId)
+                record = buildPatientRecord(patientId, dataDir, inputs.recipes, planRow=patientInfo,
+                                            predictorsRow=_row(inputs.predictorsDf, patientId))
+                planC, doseNum = deriveModelStructures(record, patientInfo, inputs.recipes, inputs.deriveNames,
+                                                       outDir, derivedFiles, inputs.segmentationsDir,
+                                                       inputs.installDir)
+                if doseNum is None:
+                    raise ValueError("No dose found in plan.")
+                patientModel = applyStructureNameMap(inputs.modelFile, _patientNameMap(record))
+                _setPatientPredictors(patientModel, record.predictors)
+                _checkStructuresPresent(planC, getRequiredStructures(patientModel))
+                fxSize, fxNum = getFractionation(patientInfo)
+                fSizeIn, fNumIn = getFractionationInputs(fxSize, fxNum, correctionType)
+                ntcp = float(doseModels.run(patientModel, doseNum, planC, fSizeIn=fSizeIn, fNumIn=fNumIn))
+            error = None
+        except Exception as exc:
+            error = str(exc)
+    if error is not None and isAborted and isAborted():
+        taskLog.errorLog.error(patientId, f"NTCP: {ABORTED_MESSAGE}")
+        return None
+    files = {"derived_files": {name: taskLog.relativePath(f) for name, f in derivedFiles.items()}} \
+        if derivedFiles else {}
+    if error is not None:
+        taskLog.recordError(patientId, f"NTCP: {error}", patientWarnings, **files)
+        return {"patient_id": patientId, "ntcp": None, "status": "error", "message": error}
+    ntcpPath = _appendNtcp(taskLog, patientId, ntcp)
+    taskLog.addOutputs([ntcpPath])
+    taskLog.recordPatient(patientId, patientWarnings, **files)
+    return {"patient_id": patientId, "ntcp": ntcp, "status": "ok", "message": ""}
+
+
+def deriveStructuresForCohort(analysisDir, errorLog=None, progressCallback=None, shouldStop=None,
+                              isAborted=None, resume=False, taskLog=None):
     """Derive the structures set to "derive" in the settings for every patient,
     without computing NTCP (see deriveModelStructures).
 
-    Each patient's exports and status are recorded in task_log.yaml under the
-    patient's "segment" section (logs.DERIVED_KEY).
+    Each patient's exports go to results/<run id>/AIseg/<patientId>/ and are listed in the task log
+    (task "derive"), with the patient's status.
 
     Args:
-        analysisDir (str): the analysis folder holding the settings file (analysis.FILE_NAME).
-        errorLog (validate.logs.ErrorLog): error log to write to.
+        analysisDir (str): <output folder>/analysis, holding analysis.yaml.
+        errorLog (validate.logs.ErrorLog): optional error log, whose run ID the run takes; None opens
+            one. Setup errors (before the run starts, with no task log) are written to it too.
         progressCallback (callable): optional f(done, total, patientId) hook,
             invoked once at the start (0, total, None), then after each patient is processed.
         shouldStop (callable): optional f() -> bool, checked before each patient;
             True stops the run there.
-        isAborted (callable): optional f() -> bool; True once the run was aborted.
-            A patient that fails after that is recorded as aborted.
+        isAborted (callable): optional f() -> bool; True once the run was aborted. The patient
+            being run isn't recorded, and the run stops.
+        resume (bool): continue the last derive run (see logs.TaskLog.start).
+        taskLog (validate.logs.TaskLog): optional task log started by the caller, who then
+            finishes it; errorLog and resume are then ignored.
 
     Returns:
-        pandas.DataFrame: One row per patient: patient_id, status ("ok" or "error"), message.
+        pandas.DataFrame: One row per patient this run processed: patient_id, status ("ok" or
+        "error"), message.
 
     Raises:
         ValueError: the settings start from pre-computed predictors, or no structure is set to "derive".
     """
-    settingsPath = os.path.join(analysisDir, analysis.FILE_NAME)
+    ownsLog = taskLog is None
+    ownsErrorLog = ownsLog and errorLog is None
+    errorLog = (errorLog or logs.ErrorLog(analysisDir)) if ownsLog else taskLog.errorLog
     try:
-        inputs = _modelInputs(settingsPath)
+        inputs = _modelInputs(os.path.join(analysisDir, analysis.FILE_NAME))
         if inputs.fromPredictors:
             raise ValueError("Structures can't be derived when starting from pre-computed predictors.")
         if not inputs.deriveNames:
             raise ValueError("No structures are set to Derive.")
-        taskLog, runIndex = logs.startRun(analysisDir, settingsPath, "model", errorLogPath=errorLog.path,
-                                          details=logs.modelFileProvenance(inputs.modelFile))
+        if ownsLog:
+            taskLog = logs.TaskLog.start(analysisDir, "derive", details=logs.modelFileProvenance(inputs.modelFile),
+                                         resume=resume, errorLog=errorLog)
     except Exception as exc:
-        errorLog.error("(setup)", str(exc))
+        _setupFailed(errorLog, exc, ownsErrorLog)
         raise
 
-    total = len(inputs.patients)
-    if progressCallback:
-        progressCallback(0, total, None)
-    rows = []
-    for i, (patientId, dataDir) in enumerate(inputs.patients):
-        if shouldStop and shouldStop():
-            break
-        derivedFiles = {}
-        result = {"status": "ok"}
-        with logs.collectWarnings() as patientWarnings:
-            try:
-                patientInfo = _row(inputs.patientInfoDf, patientId)
-                record = buildPatientRecord(patientId, dataDir, inputs.recipes, planRow=patientInfo,
-                                            predictorsRow=_row(inputs.predictorsDf, patientId))
-                deriveModelStructures(record, patientInfo, inputs.recipes, inputs.deriveNames,
-                                      analysisDir, taskLog, derivedFiles)
-            except Exception as exc:
-                result = {"status": "error", "message": _errorMessage(exc, isAborted)}
-                errorLog.error(patientId, f"Derive: {result['message']}")
-
-        rows.append({"patient_id": patientId, "status": result["status"], "message": result.get("message", "")})
-        logs.recordResult(analysisDir, taskLog, runIndex, patientId, "segment",
-                          {**result, "files": derivedFiles}, key=logs.DERIVED_KEY,
-                          warningMessages=patientWarnings)
+    def run():
+        rows = []
+        done = taskLog.donePatients()
+        total = len(inputs.patients)
         if progressCallback:
-            progressCallback(i + 1, total, patientId)
+            progressCallback(0, total, None)
+        for i, (patientId, dataDir) in enumerate(inputs.patients):
+            if (shouldStop and shouldStop()) or (isAborted and isAborted()):
+                return pd.DataFrame(rows, columns=DERIVE_COLUMNS), True
+            if patientId not in done:
+                derivedFiles = {}
+                outDir = taskLog.resultsDir / AI_SEG_DIR / patientId
+                with logs.collectWarnings() as patientWarnings:
+                    try:
+                        patientInfo = _row(inputs.patientInfoDf, patientId)
+                        record = buildPatientRecord(patientId, dataDir, inputs.recipes, planRow=patientInfo,
+                                                    predictorsRow=_row(inputs.predictorsDf, patientId))
+                        deriveModelStructures(record, patientInfo, inputs.recipes, inputs.deriveNames,
+                                              outDir, derivedFiles, inputs.segmentationsDir,
+                                              inputs.installDir)
+                        error = None
+                    except Exception as exc:
+                        error = str(exc)
+                if error is not None and isAborted and isAborted():
+                    taskLog.errorLog.error(patientId, f"Derive: {ABORTED_MESSAGE}")
+                    return pd.DataFrame(rows, columns=DERIVE_COLUMNS), True
+                files = {"derived_files": {name: taskLog.relativePath(f) for name, f in derivedFiles.items()}}
+                if error is None:
+                    taskLog.recordPatient(patientId, patientWarnings, **files)
+                else:
+                    taskLog.recordError(patientId, f"Derive: {error}", patientWarnings, **files)
+                rows.append({"patient_id": patientId, "status": "ok" if error is None else "error",
+                             "message": error or ""})
+            if progressCallback:
+                progressCallback(i + 1, total, patientId)
+        return pd.DataFrame(rows, columns=DERIVE_COLUMNS), False
 
-    logs.finishRun(analysisDir, taskLog, runIndex)
-    return pd.DataFrame(rows, columns=DERIVE_COLUMNS)
+    return _runAndFinish(run, taskLog, ownsLog)
 
 
-def deriveModelStructures(record, patientInfo, recipes, deriveNames, analysisDir, taskLog, derivedFiles=None):
+def _setupFailed(errorLog, exc, closeErrorLog):
+    """Write a setup error (before the run starts; no task log is written) to the error log."""
+    errorLog.error("(setup)", str(exc))
+    if closeErrorLog:
+        errorLog.close()
+
+
+def _runAndFinish(run, taskLog, ownsLog):
+    """Call run() -> (result, stopped). If this function started the task log, end it: finished,
+    stopped, or failed (the error written to the error log) if run raises."""
+    try:
+        result, stopped = run()
+    except Exception as exc:
+        taskLog.errorLog.error("(run)", str(exc))
+        if ownsLog:
+            taskLog.finish(logs.FAILED)
+        raise
+    if ownsLog:
+        taskLog.finish(logs.STOPPED if stopped else logs.FINISHED)
+    return result
+
+
+def _appendNtcp(taskLog, patientId, ntcp):
+    """Add a patient's NTCP to results/<run id>/ntcp.csv (patient_id, ntcp); return its path."""
+    path = taskLog.resultsDir / NTCP_FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    isNew = not path.exists()
+    with open(path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if isNew:
+            writer.writerow(["patient_id", "ntcp"])
+        writer.writerow([patientId, repr(ntcp)])
+    return path
+
+
+def chainNtcp(taskLog):
+    """{patientId: NTCP} from the ntcp.csv of every run along taskLog's chain; a later run's value
+    replaces an earlier one."""
+    values = {}
+    outDir = logs.outputDir(taskLog.analysisDir)
+    for _, log in taskLog.chain():
+        path = outDir / log["results_dir"] / NTCP_FILE_NAME
+        if path.exists():
+            df = pd.read_csv(path, dtype={"patient_id": str})
+            values.update(zip(df["patient_id"], df["ntcp"].astype(float)))
+    return values
+
+
+def _chainNtcpRows(taskLog, rows):
+    """RESULT_COLUMNS rows for every patient along the chain: this run's rows, and earlier runs'
+    patients with their recorded status and NTCP."""
+    values = chainNtcp(taskLog)
+    allRows = []
+    for patientId, entry in taskLog.chainPatients().items():
+        if patientId in rows:
+            allRows.append(rows[patientId])
+        else:
+            ok = entry.get("status") != logs.STATUS_ERROR
+            allRows.append({"patient_id": patientId, "ntcp": values.get(patientId) if ok else None,
+                            "status": "ok" if ok else "error", "message": ""})
+    return pd.DataFrame(allRows, columns=RESULT_COLUMNS)
+
+
+def deriveModelStructures(record, patientInfo, recipes, deriveNames, outDir, derivedFiles=None,
+                          segmentationsDir=None, installDir=None):
     """Load one patient's data and derive the model's "derive" structures.
 
-    Validate's own outputs are dropped from the loaded data first. Structures are
-    derived on the scan the dose is linked to (the first scan if there's no dose),
-    and each is exported to <analysisDir>/<patientId>/ (see _deriveStructures).
+    Validate's own exports are dropped from the loaded data first. Structures are derived on the
+    scan the dose is linked to (the first scan if there's no dose), and each is exported to outDir
+    (see _deriveStructures). The AI model outputs their recipes use are added first, from
+    <segmentationsDir>/<patientId>/.
 
     Args:
         record: the patient's record (data_io.build_capsule.buildPatientRecord).
         patientInfo (pandas.Series or None): the patient's plan CSV row.
         recipes (dict): {structName: settings entry} for the model's structures.
         deriveNames (list[str]): structures to derive, in order (see _deriveOrder).
-        analysisDir (str): the analysis folder.
-        taskLog (dict): the task log (for the AI outputs Segment recorded).
-        derivedFiles (dict, optional): filled with {structName: exported file, relative to analysisDir}.
+        outDir (str or Path): folder for the exports (results/<run id>/AIseg/<patientId>/).
+        derivedFiles (dict, optional): filled with {structName: exported file}.
+        segmentationsDir (str, optional): folder of AI model outputs, one subfolder per patient.
+        installDir (str, optional): AI model install folder, for the outputs' labels when they
+            have no labels.json.
 
     Returns:
         tuple: (planC, doseNum), doseNum None if the patient has no dose.
     """
-    patientId = record.pt_id
     planC = loadPatientPlanC(record)
-    planC = _dropValidateOutputs(planC, analysisDir, taskLog, patientId)
-    # Forget the last run's derived exports; this run records its own
-    ((taskLog["patients"].get(patientId) or {}).get("segment") or {}).pop(logs.DERIVED_KEY, None)
-    doseNum = getDoseIndex(planC, patientId=patientId, patientInfo=patientInfo)
+    planC = _dropValidateOutputs(planC)
+    doseNum = getDoseIndex(planC, patientId=record.pt_id, patientInfo=patientInfo)
     if deriveNames:
         scanNum = (cerrScan.getScanNumFromUID(planC.dose[doseNum].assocScanUID, planC)
                    if doseNum is not None else 0)
         existingNames = [record.structures[name] for name, recipe in recipes.items()
                          if recipe.get("source") == "existing"]
-        planC = _deriveStructures(planC, scanNum, deriveNames, existingNames, record,
-                                  analysisDir, taskLog, derivedFiles)
+        planC = _importAIOutputs(planC, scanNum, deriveNames, existingNames, record.pt_id, segmentationsDir,
+                                 installDir)
+        planC = _deriveStructures(planC, scanNum, deriveNames, existingNames, record, outDir, derivedFiles)
     return planC, doseNum
 
 #===================================
@@ -347,6 +499,7 @@ def _modelInputs(settingsPath):
         if not patients:
             _noPatientsError(dataCapsule.cohort_dir)
     modelFile = dataCapsule.model["file"]
+    segmentationsDir = (analysis.readSettings(os.path.dirname(settingsPath))["input"] or {}).get("segmentations_dir")
     planStructuresCsv = dataCapsule.plan_structures_csv
     requiredStructs = getRequiredStructures(modelFile)
     # Analysis-level recipes for the model's structures ("existing" ones may give a dataset name)
@@ -354,8 +507,9 @@ def _modelInputs(settingsPath):
     return SimpleNamespace(
         predictorsDf=predictorsDf, fromPredictors=fromPredictors, patients=patients, modelFile=modelFile,
         patientInfoDf=loadPatientInfo(planStructuresCsv) if planStructuresCsv else None,
-        recipes=recipes,
-        deriveNames=_deriveOrder(name for name in requiredStructs if recipes[name].get("source") == "derive"))
+        recipes=recipes, segmentationsDir=segmentationsDir, installDir=dataCapsule.ai_install_dir,
+        deriveNames=_deriveOrder((name for name in requiredStructs if recipes[name].get("source") == "derive"),
+                                 segmentationsDir))
 
 
 def _noPatientsError(cohortDir):
@@ -365,12 +519,6 @@ def _noPatientsError(cohortDir):
     if not discoverPatients(cohortDir):
         raise ValueError(f"No patient folders found in {cohortDir}.")
     raise ValueError(f"None of the patient folders in {cohortDir} could be read; see the error log.")
-
-
-def _errorMessage(exc, isAborted):
-    """The message recorded for a patient's error: ABORTED_MESSAGE if the run was
-    aborted (the error is then from its killed processes), else the error's text."""
-    return ABORTED_MESSAGE if isAborted and isAborted() else str(exc)
 
 
 def _useAIModel(aiModel, installDir):
@@ -403,68 +551,56 @@ def _row(df, ptId):
     return df.loc[ptId] if df is not None and ptId in df.index else None
 
 
-def _deriveOrder(structNames):
+def _deriveOrder(structNames, segmentationsDir=None):
     """structNames in the order they're derived: classic recipes first (they may be
-    used by the others), then the rest. Raises if any has no registered recipe."""
+    used by the others), then the rest. Raises if any has no registered recipe, or uses AI model
+    outputs and no segmentationsDir is given."""
     structNames = list(structNames)
     missing = [name for name in structNames if structures.getDerivation(name) is None]
     if missing:
         raise ValueError(f"No recipe registered to derive: {', '.join(missing)}. "
                          f"Use an existing structure for these instead.")
+    fromAI = [name for name in structNames if structures.getDerivation(name).aiModelName]
+    if fromAI and not segmentationsDir:
+        raise ValueError(f"Deriving {', '.join(fromAI)} needs AI model outputs; set input.segmentations_dir "
+                         f"to their folder (e.g. a Segment run's results/<run id>/AIseg).")
     return sorted(structNames, key=lambda name: structures.getDerivation(name).type != "classic")
 
 
-def _deriveStructures(planC, scanNum, deriveNames, existingNames, record, analysisDir, taskLog,
-                      derivedFiles=None):
-    """Derive deriveNames (in order) for one patient, and export each to
-    <analysisDir>/<patientId>/ for review.
-
-    The outputs of every AI model Segment ran for the patient are added first.
-    AI outputs, then derived structures, are used instead of structures of the
-    same name in the patient's data, except the "existing" structures the
-    settings name (existingNames). Each export is added to derivedFiles
-    ({structName: path relative to analysisDir}) as it's written.
-    """
-    patientId = record.pt_id
-    segment = (taskLog["patients"].get(patientId) or {}).get("segment") or {}
-    for name in deriveNames:
-        aiModel = structures.getDerivation(name).aiModelName
-        if aiModel and not logs.isSegmented(analysisDir, taskLog, patientId, aiModel):
-            raise ValueError(f"No {aiModel} outputs for this patient; run Segment for {aiModel} first.")
-
-    outDir = Path(analysisDir) / patientId
+def _importAIOutputs(planC, scanNum, deriveNames, existingNames, patientId, segmentationsDir, installDir):
+    """Add the outputs of each AI model that deriveNames' recipes use, from
+    <segmentationsDir>/<patientId>/, with pyCERR. They are used instead of structures of the same
+    name in the patient's data, except the "existing" structures the settings name (existingNames)."""
+    aiModels = list(dict.fromkeys(structures.getDerivation(name).aiModelName for name in deriveNames
+                                  if structures.getDerivation(name).aiModelName))
+    if not aiModels:
+        return planC
+    patientDir = Path(segmentationsDir) / patientId
+    if not patientDir.is_dir():
+        raise ValueError(f"No AI model outputs for this patient in {segmentationsDir}.")
     numBefore = len(planC.structure)
-    for aiModel, result in segment.items():
-        if aiModel != logs.DERIVED_KEY and logs.isSegmented(analysisDir, taskLog, patientId, aiModel):
-            planC = _importAIOutputs(aiModel, taskLog, result, outDir, scanNum, planC)
-    planC = _preferStructures(planC, range(numBefore, len(planC.structure)), existingNames)
+    for aiModel in aiModels:
+        planC = run_utils.importSeg(aiModel, installDir, str(patientDir), scanNum, planC)
+    return _preferStructures(planC, range(numBefore, len(planC.structure)), existingNames)
 
+
+def _deriveStructures(planC, scanNum, deriveNames, existingNames, record, outDir, derivedFiles=None):
+    """Derive deriveNames (in order) for one patient, and export each to outDir for review.
+
+    Derived structures are used instead of structures of the same name in the patient's data,
+    except the "existing" structures the settings name (existingNames). Each export is added to
+    derivedFiles ({structName: path}) as it's written.
+    """
+    outDir = Path(outDir)
     derivedNums = []
     for name in deriveNames:
         structNum, planC = structures.getDerivation(name).deriveFn(planC, scanNum)
         outDir.mkdir(parents=True, exist_ok=True)
         exportPath = _exportStructure(planC, structNum, record, outDir, name)
         if derivedFiles is not None:
-            derivedFiles[name] = Path(exportPath).relative_to(analysisDir).as_posix()
+            derivedFiles[name] = exportPath
         derivedNums.append(structNum)
     return _preferStructures(planC, derivedNums, existingNames)
-
-
-def _importAIOutputs(aiModel, taskLog, result, outDir, scanNum, planC):
-    """Add an AI model's outputs in outDir to planC with pyCERR, using the install
-    recorded by the Segment run that made them. Raises if the model's code or
-    models.yaml has changed since, since its labels may no longer match."""
-    runEntry = taskLog["runs"][result["run"]]
-    recorded = next((p for p in (runEntry.get("provenance") or {}).get("ai_models") or []
-                     if p["name"] == aiModel), None)
-    if recorded is None:
-        raise ValueError(f"No install recorded for {aiModel}; run Segment for {aiModel} again.")
-    current = logs.aiModelProvenance(aiModel, recorded["install_dir"])
-    for key in ("repo_commit", "models_yaml_sha256"):
-        if current[key] != recorded[key]:
-            raise ValueError(f"{aiModel} has changed since its outputs were made ({key}); "
-                             f"run Segment for {aiModel} again.")
-    return run_utils.importSeg(aiModel, recorded["install_dir"], str(outDir), scanNum, planC)
 
 
 def _preferStructures(planC, preferredNums, keepNames=()):
@@ -485,22 +621,12 @@ def _preferStructures(planC, preferredNums, keepNames=()):
     return planC
 
 
-def _dropValidateOutputs(planC, analysisDir, taskLog, patientId):
-    """Remove structures read from validate's own files (AI outputs recorded in the
-    task log, or derived-structure exports) when the patient's folder is also the
-    analysis folder, so they aren't mistaken for the patient's data."""
-    segment = (taskLog["patients"].get(patientId) or {}).get("segment") or {}
-    # files is a list for AI outputs, {structName: file} for derived exports
-    outputs = {os.path.realpath(Path(analysisDir) / f)
-               for key, result in segment.items() if key != logs.DERIVED_KEY
-               for f in result.get("files") or []}
-    derived = (segment.get(logs.DERIVED_KEY) or {}).get("files") or {}
-    outputs |= {os.path.realpath(Path(analysisDir) / f) for f in derived.values()}
-
+def _dropValidateOutputs(planC):
+    """Remove structures read from validate's own exports (<patientId>_<structName>_autoseg.dcm),
+    so they aren't mistaken for the patient's data."""
     def isOutput(struct):
         fileName = struct.structureFileName
-        return bool(fileName) and (os.path.realpath(fileName) in outputs
-                                   or Path(fileName).name.endswith(f"{AUTOSEG_SUFFIX}.dcm"))
+        return bool(fileName) and Path(fileName).name.endswith(f"{AUTOSEG_SUFFIX}.dcm")
 
     planC.structure = [s for s in planC.structure if not isOutput(s)]
     return planC

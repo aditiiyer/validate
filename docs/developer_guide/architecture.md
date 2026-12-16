@@ -26,7 +26,7 @@ The `validate` package is the `validate/` folder in the repository.
 | `seg/autoseg_pipeline.py` | Installing and running AI models through pyCERR. |
 | `seg/model_registry.py` | `ai_model_installs.yaml`: where each AI model is installed, with a hash of its weights. |
 | `modeling/apply_model.py` | Fractionation-correction inputs for a dosimetric model. |
-| `logs.py` | The task log, error logs, provenance and `segment_summary.csv`. |
+| `logs.py` | One task log and error log per run (`TaskLog`, `ErrorLog`), resume chains, and provenance. |
 
 ## How a run works
 
@@ -43,33 +43,34 @@ flowchart TD
     CSV[(Plan info CSV<br>Predictors CSV)] --> C
     C --> R
     R -->|per patient| P["pyCERR<br>load planC, AI models,<br>derive structures, NTCP"]
-    R --> TL[(task_log.yaml)]
-    R --> EL[(error log)]
-    R --> OUT[(patient output folders)]
+    R --> TL[(analysis/task_logs/<br>task log, error log)]
+    R --> OUT[(results/run id/)]
     W -->|signals: stage, progress,<br>finishedOk, failed| GUI
 ```
 
 ### Segment: `applyAutoSegToCohort`
 
 For each patient: load the scan, run each AI model in `segment.ai_models` (each in its own
-environment, through pyCERR), and record its output files and labels in the task log. A model
-already run for a patient, with its outputs still on disk, is skipped unless `overwrite=True`.
+environment, through pyCERR). Outputs go to `results/<run id>/AIseg/<patient ID>/`; the task log
+lists them with the patient's status, and records each AI model's labels once.
 
 ### Model: `applyModelToCohort`
 
 For each patient:
 
 1. Build the patient's record from the settings, plan info CSV and predictors CSV.
-2. Load the patient's data, add the AI outputs recorded by Segment, and derive the
-   structures set to `derive` (classic recipes first, since others may use them).
-   Derived structures are exported to the patient's output folder.
+2. Load the patient's data, add the AI model outputs from `input.segmentations_dir/<patient ID>/`
+   (e.g. a Segment run's `results/<run id>/AIseg/`) for recipes that use them, and derive the
+   structures set to `derive` (classic recipes first, since others may use them). Derived
+   structures are exported to `results/<run id>/AIseg/<patient ID>/`.
 3. Rename the model's structures to the patient's names, set the clinical predictors, and
    compute the NTCP with pyCERR, applying fractionation correction if the model needs it.
 
 When starting from pre-computed predictors, steps 2 and 3 are replaced by
 `doseModels.runFromPredictors` on the CSV row.
 
-Errors are per patient: a failure is recorded for that patient and the run moves on.
+Each NTCP is written to `results/<run id>/ntcp.csv`. Errors are per patient: the patient's status
+is recorded in the task log, the error in the error log, and the run moves on.
 
 ## Design decisions
 
@@ -84,9 +85,8 @@ Errors are per patient: a failure is recorded for that patient and the run moves
   settings (see {doc}`settings_and_logs`).
 
 **Results are tied to the settings that made them.**
-: Each tab's results are recorded with a hash of the settings they depend on. Changing those
-  settings clears the results (after the user confirms), so results never describe settings
-  other than the current ones.
+: Each run has its own task log and results folder, with a hash of its settings and input files.
+  A run resumes another only if the hashes match.
 
 **Provenance is recorded for every run.**
 : The task log records the VALIDATE, pyCERR and AI model commits (and whether they were
