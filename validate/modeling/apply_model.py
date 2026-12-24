@@ -34,8 +34,7 @@ def getFractionCorrectionType(modelFile):
 
 
 def getFractionationInputs(fxSize, fxNum, correctionType):
-    """Return (fSizeIn, fNumIn) for dosimetric_models.run(), checking that the
-    value the model's correction needs is available.
+    """Return the fraction size or number of the modelled dataset where fractionation correction is required.
 
     Args:
         fxSize (float or None): fraction size, from data_io.read_inputs.getFractionation.
@@ -46,6 +45,9 @@ def getFractionationInputs(fxSize, fxNum, correctionType):
     Returns:
         (fSizeIn, fNumIn) tuple; the entry not required by correctionType is
         None. Both are None when correctionType is None.
+
+    Raises:
+        ValueError: the value the correction needs is missing, or correctionType isn't recognized.
     """
     if correctionType is None:
         return None, None

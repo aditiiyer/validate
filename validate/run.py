@@ -80,7 +80,7 @@ def applyAutoSegToCohort(analysisDir, errorLog=None, progressCallback=None, stag
         segment = settings.get("segment") or {}
         installDir = segment.get("install_dir")
         device = (settings.get("compute") or {}).get("device", "cpu")
-        aiModels = [_useAIModel(name, installDir) for name in segment.get("ai_models") or []]
+        aiModels = [_getInstalledModelNum(name, installDir) for name in segment.get("ai_models") or []]
         details = {"ai_models": [logs.aiModelProvenance(modelName, installDir,
                                                         model_registry.getWeightsHash(modelNum))
                                  for modelNum, modelName in aiModels]}
@@ -169,7 +169,14 @@ def _segmentPatient(record, aiModels, installDir, device, analysisDir, taskLog, 
 
 def _recordLabels(taskLog, modelName, installDir, outDir):
     """Record an AI model's output labels ({file pattern: {label: structure name}}) once per run,
-    with its provenance."""
+    with its provenance.
+
+    Args:
+        taskLog (validate.logs.TaskLog): the run's task log.
+        modelName (str): AI model name.
+        installDir (str): folder AI models are installed in.
+        outDir (Path): folder of the model's outputs.
+    """
     entry = next((p for p in taskLog.data["provenance"].get("ai_models") or [] if p["name"] == modelName),
                  None)
     if entry is None or "labels" in entry:
@@ -274,7 +281,7 @@ def _modelPatient(patientId, dataDir, inputs, correctionType, taskLog, isAborted
                                                        inputs.installDir)
                 if doseNum is None:
                     raise ValueError("No dose found in plan.")
-                patientModel = applyStructureNameMap(inputs.modelFile, _patientNameMap(record))
+                patientModel = applyStructureNameMap(inputs.modelFile, _renamePtStructure(record))
                 _setPatientPredictors(patientModel, record.predictors)
                 _checkStructuresPresent(planC, getRequiredStructures(patientModel))
                 fxSize, fxNum = getFractionation(patientInfo)
@@ -383,7 +390,13 @@ def deriveStructuresForCohort(analysisDir, errorLog=None, progressCallback=None,
 
 
 def _setupFailed(errorLog, exc, closeErrorLog):
-    """Write a setup error (before the run starts; no task log is written) to the error log."""
+    """Write a setup error (before the run starts; no task log is written) to the error log.
+
+    Args:
+        errorLog (validate.logs.ErrorLog): the run's error log.
+        exc (Exception): the error.
+        closeErrorLog (bool): True to close the error log (the run opened it).
+    """
     errorLog.error("(setup)", str(exc))
     if closeErrorLog:
         errorLog.close()
@@ -391,7 +404,19 @@ def _setupFailed(errorLog, exc, closeErrorLog):
 
 def _runAndFinish(run, taskLog, ownsLog):
     """Call run() -> (result, stopped). If this function started the task log, end it: finished,
-    stopped, or failed (the error written to the error log) if run raises."""
+    stopped, or failed (the error written to the error log) if run raises.
+
+    Args:
+        run (callable): runs the patients, as above.
+        taskLog (validate.logs.TaskLog): the run's task log.
+        ownsLog (bool): True if the calling function started the task log.
+
+    Returns:
+        run's result.
+
+    Raises:
+        Exception: the error run raised.
+    """
     try:
         result, stopped = run()
     except Exception as exc:
@@ -405,7 +430,16 @@ def _runAndFinish(run, taskLog, ownsLog):
 
 
 def _appendNtcp(taskLog, patientId, ntcp):
-    """Add a patient's NTCP to results/<run id>/ntcp.csv (patient_id, ntcp); return its path."""
+    """Add a patient's NTCP to results/<run id>/ntcp.csv (patient_id, ntcp); return its path.
+
+    Args:
+        taskLog (validate.logs.TaskLog): the run's task log.
+        patientId (str): patient ID.
+        ntcp (float): the patient's NTCP.
+
+    Returns:
+        Path: the file.
+    """
     path = taskLog.resultsDir / NTCP_FILE_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     isNew = not path.exists()
@@ -417,9 +451,16 @@ def _appendNtcp(taskLog, patientId, ntcp):
     return path
 
 
-def chainNtcp(taskLog):
+def _chainNtcp(taskLog):
     """{patientId: NTCP} from the ntcp.csv of every run along taskLog's chain; a later run's value
-    replaces an earlier one."""
+    replaces an earlier one.
+
+    Args:
+        taskLog (validate.logs.TaskLog): the run's task log.
+
+    Returns:
+        dict: the NTCPs.
+    """
     values = {}
     outDir = logs.outputDir(taskLog.analysisDir)
     for _, log in taskLog.chain():
@@ -432,8 +473,16 @@ def chainNtcp(taskLog):
 
 def _chainNtcpRows(taskLog, rows):
     """RESULT_COLUMNS rows for every patient along the chain: this run's rows, and earlier runs'
-    patients with their recorded status and NTCP."""
-    values = chainNtcp(taskLog)
+    patients with their recorded status and NTCP.
+
+    Args:
+        taskLog (validate.logs.TaskLog): the run's task log.
+        rows (dict): {patientId: row} for the patients this run processed.
+
+    Returns:
+        pandas.DataFrame: one row per patient.
+    """
+    values = _chainNtcp(taskLog)
     allRows = []
     for patientId, entry in taskLog.chainPatients().items():
         if patientId in rows:
@@ -515,31 +564,65 @@ def _modelInputs(settingsPath):
 def _noPatientsError(cohortDir):
     """Stop a run that has no patients, before it starts, with the reason: the data
     folder holds no patient folders, or none of them could be read (each is in the
-    error log)."""
+    error log).
+
+    Args:
+        cohortDir (str): the data folder.
+
+    Raises:
+        ValueError: always.
+    """
     if not discoverPatients(cohortDir):
         raise ValueError(f"No patient folders found in {cohortDir}.")
     raise ValueError(f"None of the patient folders in {cohortDir} could be read; see the error log.")
 
 
-def _useAIModel(aiModel, installDir):
-    """(modelNum, modelName) for an AI model in the settings, after checking it is
-    installed in installDir and making that its recorded install."""
+def _getInstalledModelNum(aiModel, installDir):
+    """(modelNum, modelName) for an AI model in the settings (given by name or number), after
+    checking it is installed in installDir and making that its recorded install.
+
+    Args:
+        aiModel (str or int): the AI model's name or number.
+        installDir (str): folder AI models are installed in.
+
+    Returns:
+        (int, str): the model's number and name.
+
+    Raises:
+        RuntimeError: the model isn't installed in installDir.
+    """
     modelNum, entry = model_list.resolveModel(aiModel)
     model_registry.useInstall(modelNum, entry["name"], installDir)
     return modelNum, entry["name"]
 
 
 def _fileStamps(folder):
-    """{path relative to folder: (size, modification time)} for every file under folder."""
+    """Returns file metadata {path relative to folder: (size, modification time)} for every file in the input folder.
+
+    Args:
+        folder (str or Path): the folder.
+
+    Returns:
+        dict: {relative path: (size in bytes, modification time in ns)}.
+    """
     folder = Path(folder)
     return {f.relative_to(folder).as_posix(): (f.stat().st_size, f.stat().st_mtime_ns)
             for f in folder.rglob("*") if f.is_file()}
 
 
 def _readLabels(modelName, installDir, outDir):
-    """The model's output labels ({file pattern: {label: structure name}}), read with
-    pyCERR from the outputs' labels.json, else the install's models.yaml. None (with a
-    warning) if neither has them."""
+    """The model's output labels ({file pattern: {label: structure name}}), read using
+    pyCERR either from labels.json if returned by the model, or from models.yaml. Returns None (with a
+    warning) if neither is present.
+
+    Args:
+        modelName (str): AI model name.
+        installDir (str): folder AI models are installed in.
+        outDir (str or Path): folder of the model's outputs.
+
+    Returns:
+        dict: the labels, or None.
+    """
     try:
         return run_utils.readLabels(str(outDir), modelName, installDir)
     except (OSError, ValueError) as exc:
@@ -548,6 +631,15 @@ def _readLabels(modelName, installDir, outDir):
 
 
 def _row(df, ptId):
+    """Return dataframe row for a selected patient
+
+    Args:
+        df (pandas.DataFrame or None): the data, indexed by patient ID.
+        ptId (str): patient ID.
+
+    Returns:
+        pandas.Series: the row, or None if there's no data or no row for the patient.
+    """
     return df.loc[ptId] if df is not None and ptId in df.index else None
 
 
@@ -606,7 +698,16 @@ def _deriveStructures(planC, scanNum, deriveNames, existingNames, record, outDir
 def _preferStructures(planC, preferredNums, keepNames=()):
     """Remove structures sharing a name (case-insensitive) with one of
     preferredNums, so validate's structure is used, with a warning. Structures
-    named in keepNames (the settings' "existing" structures) are always kept."""
+    named in keepNames (the settings' "existing" structures) are always kept.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container; changed in place.
+        preferredNums (iterable[int]): indices of validate's structures.
+        keepNames (iterable of str): names of the structures to keep.
+
+    Returns:
+        cerr.plan_container.PlanC: the updated plan container.
+    """
     preferredNums = set(preferredNums)
     preferredNames = [planC.structure[i].structureName for i in preferredNums]
     keepNames = {name.lower() for name in keepNames}
@@ -623,8 +724,16 @@ def _preferStructures(planC, preferredNums, keepNames=()):
 
 def _dropValidateOutputs(planC):
     """Remove structures read from validate's own exports (<patientId>_<structName>_autoseg.dcm),
-    so they aren't mistaken for the patient's data."""
+    so they aren't mistaken for the patient's data.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container; changed in place.
+
+    Returns:
+        cerr.plan_container.PlanC: the updated plan container.
+    """
     def isOutput(struct):
+        """True if the structure was read from one of validate's exports."""
         fileName = struct.structureFileName
         return bool(fileName) and Path(fileName).name.endswith(f"{AUTOSEG_SUFFIX}.dcm")
 
@@ -632,12 +741,17 @@ def _dropValidateOutputs(planC):
     return planC
 
 
-def _patientNameMap(record):
-    """{modelStructName: name in this patient's planC}.
+def _renamePtStructure(record):
+    """Maps a modeled structure to the corresponding structure name in a given patient dataset (planC).
 
-    DICOM: the record's per-patient names (plan_structures_csv cell, else an
-    "existing" recipe's name).
-    NIfTI/NRRD: none, since masks are loaded under the model's structure names.
+    DICOM: the record's per-patient names (plan_structures_csv cell, else an "existing" recipe's name).
+    NIfTI/NRRD: none, since structures are named to match the model when masks are loaded.
+
+    Args:
+        record (validate.core.data_capsule.PatientRecord): the patient's record.
+
+    Returns:
+        dict: {modelled structure: name in planC}, for the names that differ.
     """
     if record.file_info.scan_file is not None:
         return {}
@@ -648,6 +762,13 @@ def _exportStructure(planC, structNum, record, outDir, structName):
     """Export a derived structure with pyCERR, in the patient's input format:
     RTSTRUCT for DICOM, a NIfTI mask for NIfTI/NRRD (an RTSTRUCT can't be linked
     to a scan loaded from NIfTI). Written as <patientId>_<structName>_autoseg.*
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container.
+        structNum (int): index of the structure.
+        record (validate.core.data_capsule.PatientRecord): the patient's record.
+        outDir (Path): folder to write to.
+        structName (str): the structure, as named in the model.
 
     Returns:
         str: path to the exported file.
@@ -664,7 +785,15 @@ def _exportStructure(planC, structNum, record, outDir, structName):
 
 
 def _checkStructuresPresent(planC, structNames):
-    """Raise error if any required structured are missing from planC."""
+    """Raise error if any required structures are missing before the dosimetric model is applied.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container.
+        structNames (list[str]): the structures' names in planC. One that matches several gives a warning.
+
+    Raises:
+        ValueError: a structure is missing.
+    """
     available = [s.structureName for s in planC.structure]
     missing = [name for name in structNames if not getMatchingIndex(name, available, "exact")]
     if missing:
@@ -678,7 +807,15 @@ def _checkStructuresPresent(planC, structNames):
 
 
 def _setPatientPredictors(model, predictors):
-    """Set patient-specific predictors from CSV row. Blank cells leave the model's value unchanged."""
+    """Set patient-specific predictors from CSV row. Blank cells leave the model's value unchanged.
+
+    Args:
+        model (dict): model parameters; changed in place.
+        predictors (dict): {predictor name: value or None}.
+
+    Returns:
+        dict: the model parameters.
+    """
     for name, entry in model["parameters"].items():
         if (name != "structures" and isinstance(entry, dict) and "val" in entry
                 and predictors.get(name) is not None):

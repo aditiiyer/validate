@@ -134,7 +134,7 @@ outputs: [results/20261216_143205/ntcp.csv]
   retried;
 - a resumed run can itself be resumed, so the logs form a chain (`TaskLog.chain`,
   `TaskLog.chainPatients`). Results for a resumed run use every patient along the chain; for
-  Model runs, `run.chainNtcp` reads each run's `ntcp.csv`.
+  Model runs, `run._chainNtcp` reads each run's `ntcp.csv`.
 
 `logs.resumableRun` tells a GUI whether the last run of a task can be resumed with the current
 settings.

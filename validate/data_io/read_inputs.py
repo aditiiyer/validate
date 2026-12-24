@@ -92,6 +92,14 @@ def inferFileFormat(dataDir):
     """Return data format.
     Identifies raw data format (dicom) or (nifti_nrrd).
 
+    Args:
+        dataDir (str): patient folder.
+
+    Returns:
+        str: "dicom" or "nifti_nrrd".
+
+    Raises:
+        ValueError: the folder holds both kinds of file, or neither.
     """
     fileNames = [f for f in os.listdir(dataDir) if os.path.isfile(os.path.join(dataDir, f))]
     hasImageFiles = any(f.lower().endswith(IMAGE_FILE_EXTENSIONS) for f in fileNames)
@@ -120,6 +128,9 @@ def loadPatientPlanC(record):
 
     Returns:
         cerr.plan_container.PlanC
+
+    Raises:
+        ValueError: the folder's format can't be determined, or no scan file is given for NIfTI/NRRD.
     """
     dataDir = record.file_info.data_dir
     fileFormat = inferFileFormat(dataDir)
@@ -210,6 +221,12 @@ def getDoseIndex(planC, patientId=None, patientInfo=None):
         patientId (str): DICOM subdirectory name, used in error messages.
         patientInfo (pandas.Series or None): this patient's row from
             loadPatientInfo, required when planC has more than one dose.
+
+    Returns:
+        int: index into planC.dose, or None if there is no dose.
+
+    Raises:
+        ValueError: planC has more than one dose, and "Plan name" is missing or doesn't match exactly one.
     """
     numDoses = len(planC.dose)
     if numDoses == 0:
@@ -241,13 +258,16 @@ def getDoseIndex(planC, patientId=None, patientInfo=None):
 def getFractionation(patientInfo):
     """Return this patient's (fxSize, fxNum) from plan_structures_csv.
 
-    A missing value is derived from "Prescribed dose (Gy)" and the other one.
+    A missing value is derived from "Prescribed dose (Gy)" and either fraction size or number.
     Either value is None if it can't be resolved.
 
     Args:
         patientInfo (pandas.Series or None): this patient's row from
             loadPatientInfo. None if no plan_structures_csv was given, or
             this patient has no row in it.
+
+    Returns:
+        tuple: (fxSize, fxNum), each a float or None.
     """
     return _csvFrxSize(patientInfo), _csvFrxNum(patientInfo)
 
@@ -255,7 +275,19 @@ def getFractionation(patientInfo):
 # Helper functions to read CSVs
 #============================================
 def _resolveFile(dataDir, pattern, column):
-    """Return the file in dataDir matching pattern (name or wildcard)."""
+    """Return the file in dataDir matching pattern (name or wildcard).
+
+    Args:
+        dataDir (str): patient folder.
+        pattern (str or None): file name or wildcard.
+        column (str): the CSV column the pattern is from, named in error messages.
+
+    Returns:
+        str: the file's path.
+
+    Raises:
+        ValueError: no pattern is given, or it doesn't match exactly one file.
+    """
     if pattern is None:
         raise ValueError(f"No '{column}' given for this patient in plan_structures_csv.")
     matches = sorted(glob.glob(os.path.join(dataDir, pattern)))
@@ -267,6 +299,15 @@ def _resolveFile(dataDir, pattern, column):
 
 
 def _textField(patientInfo, column):
+    """A CSV cell as text.
+
+    Args:
+        patientInfo (pandas.Series or None): the patient's row.
+        column (str): the cell's column.
+
+    Returns:
+        str: the text without surrounding spaces, or None if the row, column or value is missing.
+    """
     if patientInfo is None or column not in patientInfo:
         return None
     value = patientInfo[column]
@@ -276,6 +317,18 @@ def _textField(patientInfo, column):
 
 
 def _numericField(patientInfo, column):
+    """A CSV cell as a number.
+
+    Args:
+        patientInfo (pandas.Series or None): the patient's row.
+        column (str): the cell's column.
+
+    Returns:
+        float: the number, or None if the row, column or value is missing.
+
+    Raises:
+        ValueError: the value isn't a number.
+    """
     if patientInfo is None or column not in patientInfo:
         return None
     value = patientInfo[column]
@@ -289,6 +342,14 @@ def _numericField(patientInfo, column):
 
 
 def _csvFrxSize(patientInfo):
+    """Dose per fraction (Gy), as given or derived from the prescribed dose and number of fractions.
+
+    Args:
+        patientInfo (pandas.Series or None): the patient's row from plan_structures_csv.
+
+    Returns:
+        float: the fraction size, or None if it can't be resolved.
+    """
     frxSize = _numericField(patientInfo, "Fraction size (Gy)")
     if frxSize is not None:
         return frxSize
@@ -298,6 +359,15 @@ def _csvFrxSize(patientInfo):
 
 
 def _csvFrxNum(patientInfo):
+    """Number of fractions, as given or derived from the prescribed dose and fraction size (with a warning
+    if the result isn't a whole number).
+
+    Args:
+        patientInfo (pandas.Series or None): the patient's row from plan_structures_csv.
+
+    Returns:
+        float: the number of fractions, or None if it can't be resolved.
+    """
     frxNum = _numericField(patientInfo, "Fraction number")
     if frxNum is not None:
         return frxNum

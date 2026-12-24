@@ -66,25 +66,54 @@ RUN_END_STATUSES = (FINISHED, STOPPED, FAILED)
 
 
 def taskLogsDir(analysisDir):
-    """<analysisDir>/task_logs/, created if needed."""
+    """<analysisDir>/task_logs/, created if needed.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+
+    Returns:
+        Path: the folder.
+    """
     d = Path(analysisDir) / TASK_LOGS_DIR
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def outputDir(analysisDir):
-    """The output folder: the folder holding analysis/ and results/."""
+    """The output folder: the folder holding analysis/ and results/.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+
+    Returns:
+        Path: the folder.
+    """
     return Path(analysisDir).resolve().parent
 
 
 def resultsDir(analysisDir, runId):
-    """<output folder>/results/<run id>/."""
+    """<output folder>/results/<run id>/.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        runId (str): the run's ID.
+
+    Returns:
+        Path: the folder (not created).
+    """
     return outputDir(analysisDir) / RESULTS_DIR / runId
 
 
 def newRunId(analysisDir):
     """A run ID: the start time (YYYYMMDD_HHMMSS), with _2, _3, ... added if a run in
-    analysisDir already has that ID."""
+    analysisDir already has that ID.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+
+    Returns:
+        str: the run ID.
+    """
     base = datetime.now().strftime("%Y%m%d_%H%M%S")
     folder = taskLogsDir(analysisDir)
     runId, n = base, 1
@@ -100,23 +129,48 @@ class ErrorLog:
     """A run's error log: one line per error or warning."""
 
     def __init__(self, analysisDir, runId=None):
-        """Open <analysisDir>/task_logs/error_log_<run id>.txt (a new run ID if none is given)."""
+        """Open <analysisDir>/task_logs/error_log_<run id>.txt (a new run ID if none is given).
+
+        Args:
+            analysisDir (str or Path): <output folder>/analysis.
+            runId (str or None): the run's ID.
+        """
         self.runId = runId or newRunId(analysisDir)
         self.path = taskLogsDir(analysisDir) / f"{ERROR_LOG_PREFIX}{self.runId}.txt"
         self._file = open(self.path, "a")
 
     def error(self, patientId, message):
+        """Write an error.
+
+        Args:
+            patientId (str): the patient's ID, or e.g. "(run)" if it isn't about one patient.
+            message (str): the error.
+        """
         self._write("ERROR", patientId, message)
 
     def warning(self, patientId, message):
+        """Write a warning.
+
+        Args:
+            patientId (str): the patient's ID, or e.g. "(run)" if it isn't about one patient.
+            message (str): the warning.
+        """
         self._write("WARNING", patientId, message)
 
     def _write(self, level, patientId, message):
+        """Write a message as one line, at once.
+
+        Args:
+            level (str): "ERROR" or "WARNING".
+            patientId (str): the patient's ID.
+            message (str): the message; line breaks become spaces.
+        """
         oneLine = " ".join(str(message).split())
         self._file.write(f"[{level}] {patientId}: {oneLine}\n")
         self._file.flush()
 
     def close(self):
+        """Close the file, if it's open."""
         if not self._file.closed:
             self._file.close()
 
@@ -125,7 +179,14 @@ class ErrorLog:
 # Task log
 #============================================
 class TaskLog:
-    """One run's task log (see the module docstring). Start a run with TaskLog.start."""
+    """One run's task log (see the module docstring). Start a run with TaskLog.start.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        path (str or Path): the task log's file.
+        data (dict): its contents.
+        errorLog (ErrorLog): the run's error log.
+    """
 
     def __init__(self, analysisDir, path, data, errorLog):
         self.analysisDir = str(analysisDir)
@@ -207,6 +268,7 @@ class TaskLog:
 
     @property
     def runId(self):
+        """The run's ID."""
         return self.data["run_id"]
 
     @property
@@ -215,14 +277,27 @@ class TaskLog:
         return resultsDir(self.analysisDir, self.runId)
 
     def relativePath(self, path):
-        """path relative to the output folder, as task logs record paths."""
+        """path relative to the output folder, as task logs record paths.
+
+        Args:
+            path (str or Path): the file or folder.
+
+        Returns:
+            str: the relative path, with forward slashes.
+        """
         return Path(os.path.relpath(Path(path).resolve(), outputDir(self.analysisDir))).as_posix()
 
     # Recording
 
     def recordPatient(self, patientId, warningMessages=(), **results):
         """Record a patient that ran: STATUS_OK, or STATUS_WARNING if there were warnings (written to
-        the error log). results are added to the patient's entry (e.g. files=[...])."""
+        the error log). results are added to the patient's entry (e.g. files=[...]).
+
+        Args:
+            patientId (str): patient ID.
+            warningMessages (iterable of str): the patient's warnings.
+            **results: entries to add, as above.
+        """
         for message in warningMessages:
             self.errorLog.warning(patientId, message)
         status = STATUS_WARNING if warningMessages else STATUS_OK
@@ -231,7 +306,14 @@ class TaskLog:
 
     def recordError(self, patientId, messages, warningMessages=(), **results):
         """Record a patient that failed: STATUS_ERROR; the errors (a message or a list) and any
-        warnings go to the error log."""
+        warnings go to the error log.
+
+        Args:
+            patientId (str): patient ID.
+            messages (str or list[str]): the errors.
+            warningMessages (iterable of str): the patient's warnings.
+            **results: entries to add to the patient's entry (e.g. files=[...]).
+        """
         for warningMessage in warningMessages:
             self.errorLog.warning(patientId, warningMessage)
         for message in [messages] if isinstance(messages, str) else messages:
@@ -240,12 +322,20 @@ class TaskLog:
         self._write()
 
     def recordRunWarnings(self, warningMessages):
-        """Write run-level warnings (not about one patient) to the error log."""
+        """Write run-level warnings (not about one patient) to the error log.
+
+        Args:
+            warningMessages (iterable of str): the warnings.
+        """
         for message in warningMessages:
             self.errorLog.warning("(run)", message)
 
     def addOutputs(self, paths):
-        """Add files the run wrote (any path; recorded relative to the output folder)."""
+        """Add files the run wrote (any path; recorded relative to the output folder).
+
+        Args:
+            paths (iterable of str or Path): the files; those already listed aren't added again.
+        """
         for path in paths:
             relPath = self.relativePath(path)
             if relPath not in self.data["outputs"]:
@@ -253,7 +343,14 @@ class TaskLog:
         self._write()
 
     def update(self, **sections):
-        """Add or replace top-level sections, e.g. a GUI's own run details."""
+        """Add or replace top-level sections, e.g. a GUI's own run details.
+
+        Args:
+            **sections: {section: contents}.
+
+        Raises:
+            ValueError: a section is one that only the other TaskLog methods may change.
+        """
         reserved = set(sections) & {"run_id", "task", "status", "started", "ended", "resumes_from",
                                     "settings", "settings_hash", "patients", "outputs"}
         if reserved:
@@ -263,7 +360,14 @@ class TaskLog:
 
     def finish(self, status=FINISHED):
         """End the run (FINISHED, STOPPED or FAILED), close the error log and make the task log
-        read-only."""
+        read-only.
+
+        Args:
+            status (str): how the run ended (one of RUN_END_STATUSES).
+
+        Raises:
+            ValueError: status isn't one of RUN_END_STATUSES.
+        """
         if status not in RUN_END_STATUSES:
             raise ValueError(f"status must be one of {list(RUN_END_STATUSES)}, got {status!r}.")
         self.data["status"] = status
@@ -275,21 +379,38 @@ class TaskLog:
     # The chain of resumed runs
 
     def chain(self):
-        """[(path, task log)] from the first run of the chain to this one."""
+        """[(path, task log)] from the first run of the chain to this one.
+
+        Returns:
+            list of (Path, dict): the runs, oldest first.
+        """
         return runChain(self.analysisDir, self.path)
 
     def chainPatients(self):
-        """{patientId: entry} recorded along the chain; a later run's entry replaces an earlier one."""
+        """{patientId: entry} recorded along the chain; a later run's entry replaces an earlier one.
+
+        Returns:
+            dict: the patients' entries.
+        """
         patients = {}
         for _, log in self.chain():
             patients.update(log.get("patients") or {})
         return patients
 
     def donePatients(self):
-        """Patients recorded along the chain, whatever their status; a resumed run skips them."""
+        """Patients recorded along the chain, whatever their status; a resumed run skips them.
+
+        Returns:
+            set of str: patient IDs.
+        """
         return set(self.chainPatients())
 
     def _write(self):
+        """Write the task log to its file.
+
+        Raises:
+            RuntimeError: the run has ended, so the file is read-only.
+        """
         if self.data["status"] != RUNNING and self.path.exists() and not os.access(self.path, os.W_OK):
             raise RuntimeError(f"{self.path.name} is closed; run {self.runId} has ended.")
         _writeYaml(self.path, self.data)
@@ -297,6 +418,12 @@ class TaskLog:
 
 def readTaskLog(path):
     """Return the task log at path.
+
+    Args:
+        path (str or Path): the task log's file.
+
+    Returns:
+        dict: the task log's contents.
 
     Raises:
         ValueError: it can't be read or isn't a task log.
@@ -314,7 +441,15 @@ def readTaskLog(path):
 
 
 def taskLogs(analysisDir, task=None):
-    """[(path, task log)] in analysisDir's task_logs/, oldest run first; only task's if given."""
+    """[(path, task log)] in analysisDir's task_logs/, oldest run first; only task's if given.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        task (str or None): the task to list, e.g. "model"; None lists every task's.
+
+    Returns:
+        list of (Path, dict): each log's file and contents.
+    """
     folder = Path(analysisDir) / TASK_LOGS_DIR
     found = []
     for path in folder.glob(f"{TASK_LOG_PREFIX}*.yaml"):
@@ -325,14 +460,31 @@ def taskLogs(analysisDir, task=None):
 
 
 def lastRun(analysisDir, task):
-    """(path, task log) of task's latest run, or None."""
+    """(path, task log) of task's latest run, or None.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        task (str): the task, e.g. "model".
+
+    Returns:
+        (Path, dict): the log's file and contents, or None.
+    """
     runs = taskLogs(analysisDir, task)
     return runs[-1] if runs else None
 
 
 def resumableRun(analysisDir, task, settings=None):
     """(path, task log) of task's latest run if it can be resumed with settings (None reads
-    analysis.yaml): it didn't finish, and its settings hash matches. Else None."""
+    analysis.yaml): it didn't finish, and its settings hash matches. Else None.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        task (str): the task, e.g. "model".
+        settings (dict or None): the settings to resume with.
+
+    Returns:
+        (Path, dict): the log's file and contents, or None.
+    """
     previous = lastRun(analysisDir, task)
     if previous is None or previous[1]["status"] == FINISHED:
         return None
@@ -342,7 +494,18 @@ def resumableRun(analysisDir, task, settings=None):
 
 
 def runChain(analysisDir, path):
-    """[(path, task log)] from the first run of path's chain (following resumes_from) to path."""
+    """[(path, task log)] from the first run of path's chain (following resumes_from) to path.
+
+    Args:
+        analysisDir (str or Path): <output folder>/analysis.
+        path (str or Path): the last run's task log.
+
+    Returns:
+        list of (Path, dict): each log's file and contents, oldest first.
+
+    Raises:
+        ValueError: a log in the chain is missing, or the chain loops.
+    """
     folder = Path(analysisDir) / TASK_LOGS_DIR
     chain = []
     seen = set()
@@ -360,7 +523,12 @@ def runChain(analysisDir, path):
 
 
 def _endCrashedRun(path, taskLog):
-    """Mark a run still "running" as crashed and make its log read-only."""
+    """Mark a run still "running" as crashed and make its log read-only.
+
+    Args:
+        path (Path): the task log's file.
+        taskLog (dict): its contents; its status is changed in place.
+    """
     os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR)
     taskLog["status"] = CRASHED
     _writeYaml(path, taskLog)
@@ -368,18 +536,35 @@ def _endCrashedRun(path, taskLog):
 
 
 def _makeReadOnly(path):
+    """Remove write permission from a file.
+
+    Args:
+        path (str or Path): the file.
+    """
     mode = os.stat(path).st_mode
     os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
 
 
 def _runIdKey(runId):
-    """Sort key for run IDs: start time, then the _2, _3 ... suffix."""
+    """Sort key for run IDs: start time, then the _2, _3 ... suffix.
+
+    Args:
+        runId (str): the run ID.
+
+    Returns:
+        tuple: (date, time, suffix number); 1 if there's no suffix.
+    """
     parts = str(runId).split("_")
     return (parts[0], parts[1] if len(parts) > 1 else "", int(parts[2]) if len(parts) > 2 else 1)
 
 
 def _writeYaml(path, data):
-    """Write data to path atomically (temporary file, then rename)."""
+    """Write data to path atomically (temporary file, then rename).
+
+    Args:
+        path (str or Path): the file; its folder is created if needed.
+        data (dict): the contents.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmpPath = path.with_name(path.name + ".tmp")
@@ -389,7 +574,12 @@ def _writeYaml(path, data):
 
 
 def clearResults(analysisDir, tab):
-    """Does nothing: each run has its own task log. Kept until the GUIs no longer call it."""
+    """Does nothing: each run has its own task log. Kept until the GUIs no longer call it.
+
+    Args:
+        analysisDir (str): not used.
+        tab (str): not used.
+    """
     return None
 
 
@@ -403,6 +593,9 @@ def collectWarnings():
         with collectWarnings() as messages:
             ...
         # messages now holds the unique warning texts, in order
+
+    Yields:
+        list[str]: the messages, filled in when the block ends.
     """
     messages = []
     with warnings.catch_warnings(record=True) as caught:
@@ -418,7 +611,14 @@ def collectWarnings():
 # Provenance
 #============================================
 def modelFileProvenance(modelFile):
-    """Model-tab provenance: the hash of the dosimetric model file."""
+    """Model-tab provenance: the hash of the dosimetric model file.
+
+    Args:
+        modelFile (str): the model's parameter file.
+
+    Returns:
+        dict: {"model_file_sha256": hex digest}.
+    """
     return {"model_file_sha256": _fileSha256(modelFile)}
 
 
@@ -426,7 +626,16 @@ def aiModelProvenance(aiModel, installDir, weightsSha256=None):
     """Provenance of one AI model install: its number, name, install folder,
     code commit (and whether it has uncommitted changes), and hashes of its
     models.yaml and weights. weightsSha256 comes from the install record, since
-    hashing the weights on every run is slow."""
+    hashing the weights on every run is slow.
+
+    Args:
+        aiModel (str or int): the model's name or number (see cerr.ai_models).
+        installDir (str): folder AI models are installed in.
+        weightsSha256 (str or None): the weights' hash (see seg.model_registry.getWeightsHash).
+
+    Returns:
+        dict: the model's provenance entry.
+    """
     from cerr.ai_models import install_utils, model_list
     modelNum, _ = model_list.resolveModel(aiModel)
     modelName, repo, _ = install_utils.getModel(aiModel)
@@ -460,13 +669,28 @@ def _provenance():
 
 def _userModified(repoDir):
     """True if repoDir's git checkout has uncommitted changes to tracked files,
-    None if it isn't a git checkout."""
+    None if it isn't a git checkout.
+
+    Args:
+        repoDir (str or Path): the folder.
+
+    Returns:
+        bool: whether it has uncommitted changes, or None.
+    """
     if _git(repoDir, "rev-parse", "HEAD") is None:
         return None
     return bool(_git(repoDir, "status", "--porcelain", "--untracked-files=no"))
 
 
 def _fileSha256(path):
+    """SHA-256 of a file's contents.
+
+    Args:
+        path (str or Path): the file.
+
+    Returns:
+        str: hex digest.
+    """
     digest = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -476,7 +700,14 @@ def _fileSha256(path):
 
 def _hardware(device="cpu"):
     """The machine, and the GPU(s) the run uses (see _gpusUsed); device is the
-    settings' compute.device, and only Segment runs (AI models) use a GPU."""
+    settings' compute.device, and only Segment runs (AI models) use a GPU.
+
+    Args:
+        device (str): "cpu" or "gpu".
+
+    Returns:
+        dict: the task log's hardware section.
+    """
     return {
         "os": platform.platform(),
         "machine": platform.machine(),
@@ -489,7 +720,14 @@ def _gpusUsed(device):
     """The GPU an AI model uses, not every GPU in the machine: none on the CPU; on a
     Mac, its Apple-silicon GPU (MPS); with NVIDIA GPUs, the first one visible to the
     model, i.e. the first in CUDA_VISIBLE_DEVICES if it's set, else GPU 0, numbered
-    as nvidia-smi does (runAIModel sets CUDA_DEVICE_ORDER=PCI_BUS_ID to match)."""
+    as nvidia-smi does (runAIModel sets CUDA_DEVICE_ORDER=PCI_BUS_ID to match).
+
+    Args:
+        device (str): "cpu" or "gpu".
+
+    Returns:
+        list of dict: the GPU's name (with its index and UUID if NVIDIA); empty if none is used.
+    """
     if device != "gpu":
         return []
     if sys.platform == "darwin":
@@ -509,11 +747,27 @@ def _gpusUsed(device):
 
 
 def _git(repoDir, *args):
+    """Output of a git command run in a folder.
+
+    Args:
+        repoDir (str or Path): the folder.
+        *args (str): the git command and its arguments.
+
+    Returns:
+        str: the output, or None if the command fails (e.g. not a git checkout).
+    """
     return _run(["git", "-C", str(repoDir), *args])
 
 
 def _run(cmd):
-    """Output of cmd, or None if it can't be run or fails."""
+    """Output of cmd, or None if it can't be run or fails.
+
+    Args:
+        cmd (list[str]): the command and its arguments.
+
+    Returns:
+        str: the output without surrounding whitespace, or None.
+    """
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -522,12 +776,33 @@ def _run(cmd):
 
 
 def _canonical(obj):
+    """An object as JSON text that doesn't depend on key order.
+
+    Args:
+        obj: the object.
+
+    Returns:
+        str: the text.
+    """
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def _sha256(text):
+    """SHA-256 of a text.
+
+    Args:
+        text (str): the text.
+
+    Returns:
+        str: hex digest.
+    """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _now():
+    """The current local time.
+
+    Returns:
+        str: YYYY-MM-DDTHH:MM:SS.
+    """
     return datetime.now().isoformat(timespec="seconds")

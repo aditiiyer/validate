@@ -40,12 +40,12 @@ def ofCohort(df, cohort):
     return df[df[cohort["column"]].astype(str).str.strip().str.lower() == cohort["value"]]
 
 
-def _fieldValues(df, spec, cohorts):
+def _fieldValues(siteDf, spec, cohorts):
     """(cohort name, field, group, reference, the site's values) of each reference value. Percentages are
     compared on 1/0 values. Cohorts with no patients are left out; the values are None if a column is absent.
 
     Args:
-        df (pandas.DataFrame): the site's data, one row per patient.
+        siteDf (pandas.DataFrame): the site's data, one row per patient.
         spec: the tool's data dictionary (see the module docstring).
         cohorts (list of dict): the reference cohorts.
 
@@ -53,14 +53,14 @@ def _fieldValues(df, spec, cohorts):
         tuple: (cohort name, field, group, reference, values). The reference is a percentage, or (mean, SD).
     """
     for cohort in cohorts:
-        patients = ofCohort(df, cohort)
-        if patients.empty:
+        patientsDf = ofCohort(siteDf, cohort)
+        if patientsDf.empty:
             continue
         for field in cohort["fields"]:
             _, column, statistic, references = field
-            values = _values(patients, spec, column, statistic)
+            values = _values(patientsDf, spec, column, statistic)
             for group, value in references.items():
-                yield cohort["name"], field, group, value, _inGroup(values, patients, spec, group)
+                yield cohort["name"], field, group, value, _inGroup(values, patientsDf, spec, group)
 
 
 def _values(df, spec, column, statistic):

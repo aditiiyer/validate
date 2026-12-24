@@ -230,7 +230,14 @@ def toAnalysisDict(dataCapsule):
 
 
 def readSettings(analysisDir):
-    """Return the settings in analysisDir's analysis.yaml, or None if there are none yet."""
+    """Return the settings in analysisDir's analysis.yaml, or None if there are none yet.
+
+    Args:
+        analysisDir (str): <output folder>/analysis.
+
+    Returns:
+        dict: the settings, unchecked (see checkSettings).
+    """
     path = os.path.join(analysisDir, FILE_NAME)
     if not os.path.exists(path):
         return None
@@ -242,6 +249,10 @@ def saveSettings(analysisDict, analysisDir):
     """Write analysisDict to analysisDir's analysis.yaml, replacing any earlier settings.
 
     The settings may be incomplete (checkSettings with complete=False); a run checks them in full.
+
+    Args:
+        analysisDict (dict): the settings. A model given by name only has its parameter file filled in.
+        analysisDir (str): <output folder>/analysis, created if needed.
 
     Returns:
         str: path to analysis.yaml.
@@ -304,7 +315,14 @@ def toDataCapsule(path):
 
 
 def analysisHash(path):
-    """Return the SHA-256 of analysis.yaml's exact bytes, for run_log.yaml."""
+    """Return the SHA-256 of analysis.yaml's exact bytes, for run_log.yaml.
+
+    Args:
+        path (str): path to analysis.yaml.
+
+    Returns:
+        str: hex digest.
+    """
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
@@ -330,6 +348,12 @@ def settingsHash(analysisDict):
     """SHA-256 of the settings and of the input files they name (inputFileHashes), in canonical
     form, so formatting, key order and comments don't change it. A run resumes another only if
     their settings hashes match.
+
+    Args:
+        analysisDict (dict): the settings.
+
+    Returns:
+        str: hex digest.
     """
     canonical = json.dumps({"settings": analysisDict, "input_files": inputFileHashes(analysisDict)},
                            sort_keys=True, separators=(",", ":"), default=str)
@@ -337,6 +361,14 @@ def settingsHash(analysisDict):
 
 
 def _fileSha256(path):
+    """SHA-256 of a file's contents.
+
+    Args:
+        path (str): the file.
+
+    Returns:
+        str: hex digest.
+    """
     digest = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):

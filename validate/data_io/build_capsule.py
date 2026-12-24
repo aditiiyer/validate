@@ -105,12 +105,31 @@ def buildPatientRecord(ptId, dataDir, recipes, planRow=None, predictorsRow=None,
 
 
 def _row(df, ptId):
+    """A patient's row of a CSV's data.
+
+    Args:
+        df (pandas.DataFrame or None): the data, indexed by patient ID (see loadPatientInfo).
+        ptId (str): patient ID.
+
+    Returns:
+        pandas.Series: the row, or None if there's no data or no row for the patient.
+    """
     return df.loc[ptId] if df is not None and ptId in df.index else None
 
 
 def _fileInfo(dataDir, planRow, isImageFiles, recipes):
     """Patient folder plus, for NIfTI/NRRD, the scan, dose and structure mask
-    files (relative to it). A blank structure cell adds no mask file."""
+    files (relative to it). A blank structure cell adds no mask file.
+
+    Args:
+        dataDir (str): patient folder.
+        planRow (pandas.Series or None): the patient's row from plan_structures_csv.
+        isImageFiles (bool): True for NIfTI/NRRD data, False for DICOM.
+        recipes (dict): analysis-level structure recipes (DataCapsule.structures).
+
+    Returns:
+        FileInfo: the patient's files.
+    """
     fileInfo = FileInfo(data_dir=dataDir)
     if isImageFiles:
         scanPattern = _textField(planRow, "Scan file")
@@ -129,6 +148,14 @@ def _fileInfo(dataDir, planRow, isImageFiles, recipes):
 
 
 def _planInfo(planRow):
+    """The plan data given in a patient's plan_structures_csv row.
+
+    Args:
+        planRow (pandas.Series or None): the patient's row from plan_structures_csv.
+
+    Returns:
+        PlanInfo: the plan data, or None if the patient has no row.
+    """
     if planRow is None:
         return None
     fxSize, fxNum = getFractionation(planRow)
@@ -143,6 +170,14 @@ def _structureNames(recipes, planRow, isImageFiles):
     DICOM: Read from plan_structures_csv cell gives the patient's own name; otherwise
     an "existing" recipe's name is used. Generated structures (ai, classic,
     derived) and NIfTI/NRRD masks are named after the modelled structure.
+
+    Args:
+        recipes (dict): analysis-level structure recipes (DataCapsule.structures).
+        planRow (pandas.Series or None): the patient's row from plan_structures_csv.
+        isImageFiles (bool): True for NIfTI/NRRD data, False for DICOM.
+
+    Returns:
+        dict: {modelled structure: name in planC}.
     """
     names = {}
     for structName, recipe in recipes.items():

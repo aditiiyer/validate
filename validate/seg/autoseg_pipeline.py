@@ -96,6 +96,10 @@ def removePartialDownloads(modelNums, installBaseDir):
     repositories: get_weights.py downloads into <repo>/weights/.get_weights_*
     and moves the weights into place only once they're complete.
 
+    Args:
+        modelNums (iterable[int]): AI model numbers.
+        installBaseDir (str): directory models are installed under.
+
     Returns:
         list[str]: the folders deleted.
     """
@@ -111,7 +115,14 @@ def removePartialDownloads(modelNums, installBaseDir):
 
 def modelDevice(device):
     """The --device value for an AI model, from the settings' compute.device:
-    "cuda" for gpu ("mps" on a Mac), "cpu" for cpu."""
+    "cuda" for gpu ("mps" on a Mac), "cpu" for cpu.
+
+    Args:
+        device (str): "gpu" or "cpu".
+
+    Returns:
+        str: "cuda", "mps" or "cpu".
+    """
     if device == "gpu":
         return "mps" if sys.platform == "darwin" else "cuda"
     return "cpu"
@@ -135,6 +146,9 @@ def runAIModel(modelNum, record, sessionDir,
             as --device (see modelDevice) to models whose script accepts it. A model
             asked for a GPU it can't use stops with an error, rather than running
             on the CPU. None leaves the choice to the model.
+
+    Raises:
+        RuntimeError: the model isn't installed.
     """
     installed, installInfo = model_registry.getInstallInfo(modelNum)
     if not installed:

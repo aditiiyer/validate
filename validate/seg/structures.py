@@ -30,6 +30,12 @@ STRUCTURE_REGISTRY: dict[str, StructureDerivation] = {}
 def getDerivation(structName):
     """Return the StructureDerivation for structName, or None if no
     derivation is registered yet.
+
+    Args:
+        structName (str): the structure, as named in the model.
+
+    Returns:
+        StructureDerivation: the recipe, or None.
     """
     return STRUCTURE_REGISTRY.get(structName)
 
@@ -66,7 +72,12 @@ def getRequiredAiModels(structNames):
 
 def loadModelJSON(modelFile):
     """Load a model's parameter dict.
-    modelFile: a built-in model name, a path to a parameter JSON file, or a dict (returned as-is).
+
+    Args:
+        modelFile (str or dict): a built-in model name, a path to a parameter JSON file, or a dict (returned as-is).
+
+    Returns:
+        dict: the model parameters.
     """
     if isinstance(modelFile, dict):
         return modelFile
@@ -78,6 +89,15 @@ def loadModelJSON(modelFile):
 
 def getRequiredStructures(modelFile):
     """Return the structure names a model requires or an empty list if none.
+
+    Args:
+        modelFile (str or dict): as for loadModelJSON.
+
+    Returns:
+        list[str]: the names.
+
+    Raises:
+        ValueError: the model's "structures" entry isn't a dict, list or text.
     """
     model = loadModelJSON(modelFile)
     modelStructs = model.get("parameters", {}).get("structures")
@@ -114,6 +134,7 @@ def applyStructureNameMap(modelFile, structNameMap):
     modelStructs = model.get("parameters", {}).get("structures")
 
     def _rename(name):
+        """The dataset's name for a structure, or its own name if it has no mapping."""
         return structNameMap.get(name) or name
 
     if isinstance(modelStructs, dict):
@@ -135,6 +156,18 @@ def applyStructureNameMap(modelFile, structNameMap):
 # Derive structures required by dosimetric models
 #--------------------------------------------------------------
 def _getIndex(planC, strName):
+    """Index of the first structure in planC with a name.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container.
+        strName (str): the structure's name, matched in full.
+
+    Returns:
+        int: index into planC.structure.
+
+    Raises:
+        ValueError: planC has no such structure.
+    """
     strList = [s.structureName for s in planC.structure]
     matches = cerrStr.getMatchingIndex(strName, strList, 'exact')
     if not matches:
@@ -143,12 +176,30 @@ def _getIndex(planC, strName):
 
 
 def deriveOralCavity(planC, scanNum):
+    """Oral cavity: the AI model's Oral_Cavity, renamed.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container, with the AI model's outputs.
+        scanNum (int): index of the scan (not used).
+
+    Returns:
+        tuple: (structNum, planC), the structure's index and the updated plan container.
+    """
     structNum = _getIndex(planC, 'Oral_Cavity')
     planC.structure[structNum].structureName = 'Oral cavity'
     return structNum, planC
 
 
 def deriveSubmandibularGlands(planC, scanNum):
+    """Submandibular glands: the union of the AI model's left and right glands.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container, with the AI model's outputs.
+        scanNum (int): index of the scan (not used).
+
+    Returns:
+        tuple: (structNum, planC), the structure's index and the updated plan container.
+    """
     outStructName = 'Submandibular glands'
     planC = cerrStr.structUnion(['Submandibular_L','Submandibular_R'], planC, unionStructName=outStructName)
     structNum = len(planC.structure)-1

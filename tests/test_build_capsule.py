@@ -1,4 +1,4 @@
-"""Test 13: a patient whose record can't be built is logged and skipped (data_io/build_capsule.py)."""
+"""A patient whose record can't be built is logged and skipped (data_io/build_capsule.py)."""
 
 import pytest
 
