@@ -1,12 +1,100 @@
 """Apply a cerr.roe dosimetric model to a single patient dataset/pre-computed predictors.
 """
 
+import copy
 import json
+
+import numpy as np
 from cerr.roe import dosimetric_models as doseModels
 
 
+def loadModel(modelFile):
+    """A model's parameters, returned as a dictionary.
+
+    Args:
+        modelFile (str or dict): built-in model name, path to a model parameter JSON file, or
+            the parameters (returned as a copy).
+
+    Returns:
+        dict: the model parameters.
+    """
+    if isinstance(modelFile, dict):
+        return copy.deepcopy(modelFile)
+    if ".json" not in modelFile:
+        modelFile = doseModels.mapModelToFile(modelFile)
+    with open(modelFile, "r") as f:
+        return json.load(f)
+
+
+def predictorNames(model, settings=()):
+    """List predictors in a specified model: "<structure> <metric>" for dose metrics, the
+    parameter name otherwise (compatible with pyCERR's runFromPredictors).
+
+    Args:
+        model (dict): model parameters.
+        settings (iterable of str): names of run-wide settings (e.g. "timeMonths"); left out.
+
+    Returns:
+        list[str]: the names.
+    """
+    params = model["parameters"]
+    names = [f"{struct} {metric}" for struct, metrics in params.get("structures", {}).items()
+             for metric in metrics]
+    names += [name for name, entry in params.items()
+              if name not in ("structures", "baselineHazard") and name not in settings
+              and isinstance(entry, dict) and "val" in entry and entry["val"] is None]
+    return names
+
+
+def listHyperParams(modelFile):
+    """A model's hyperparameters that apply to a whole run (cohort).
+
+    Args:
+        modelFile (str or dict): as for loadModel.
+
+    Returns:
+        dict: {name: {"val": the model file's value, None if the user must choose,
+        "options": {label: allowed value}, empty if any value is allowed}}.
+    """
+    return {name: {"val": entry.get("val"), "options": dict(entry.get("desc") or {})}
+            for name, entry in (loadModel(modelFile).get("hyperParameters") or {}).items()}
+
+
+def predictedRisks(model, patientPredictors, hyperParams=None):
+    """Batch pyCERR's runFromPredictors across a cohort. Returned value depends on outputType setting.
+
+    Args:
+        model (dict): model parameters.
+        patientPredictors (list of dict): {predictor name: value} per patient (see
+            validate.run._getPatientPredictors).
+        hyperParams (dict): {name: value} for the model's hyperparameters, e.g.
+            {"timeMonths": 24, "outputType": "survival"}.
+
+    Returns:
+        numpy.ndarray: one prediction per patient.
+    """
+    return np.array([float(doseModels.runFromPredictors(model, predictors, hyperParams=hyperParams))
+                     for predictors in patientPredictors])
+
+
+def baselineHazard(model, timeMonths):
+    """A Cox model's baseline cumulative hazard at timeMonths, from the model file's valByTime.
+
+    Args:
+        model (dict): model parameters.
+        timeMonths (int): follow-up time in months.
+
+    Returns:
+        float: the hazard, or None.
+    """
+    for time, hazard in model["parameters"]["baselineHazard"].get("valByTime", {}).items():
+        if float(time) == timeMonths and hazard is not None:
+            return float(hazard)
+    return None
+
+
 def getFractionCorrectionType(modelFile):
-    """Return the fractionation-correction type a model requires.
+    """Return the fractionation-correction method a model requires.
 
     Args:
         modelFile (str): built-in model name or path to a model parameter
@@ -14,11 +102,11 @@ def getFractionCorrectionType(modelFile):
 
     Returns:
         "frxSize", "frxNum", or None if the model needs no correction.
+
+    Raises:
+        ValueError: the model requires correction, but its correctionType isn't recognized.
     """
-    if isinstance(modelFile, str) and ".json" not in modelFile:
-        modelFile = doseModels.mapModelToFile(modelFile)
-    with open(modelFile, "r") as f:
-        model = json.load(f)
+    model = loadModel(modelFile)
 
     if model.get("fractionCorrect", "No").strip().lower() != "yes":
         return None

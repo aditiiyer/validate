@@ -1,86 +1,54 @@
 """Create, read, or modify analysis.yaml, which contains the user configurations for an analysis.
 
-analysis.yaml is in <output folder>/analysis/. A GUI rewrites it on every selection change once an
-output folder is chosen, so it may be incomplete; a run checks it (checkSettings) before starting.
+analysis.yaml is written to <output folder>/analysis/. A GUI rewrites it on every selection change once an
+output folder is chosen. It is checked (checkSettings) before starting an analysis.
 
-    gui: xerostomia                # the GUI that wrote it (a key of GUI_SECTIONS); absent outside a GUI
-    xerostomia:                    # that GUI's selections (see GUI_SECTIONS)
-      center_id: UMCG
-      stage: L1
-      data_dir: /data/cohort
-      predictors_csv: /data/predictors.csv
-      plan_info_csv: null
-    input:
+# Example
+    gui: xerostomia                # The interface used for analysis; absent outside a GUI
+    xerostomia:                    # The GUI's own choices (see valid_settings.GUI_KEYS)
+      center_id: ####
+      validation_level: L1
+    input:                         # Data inputs, listed here only
       start_from: dicom            # dicom | nifti | nrrd | predictors
       data_dir: /data/cohort       # null if start_from: predictors
-      predictors_csv: null
+      predictors_csv: /data/predictors.csv
       plan_structures_csv: null
-      outcomes_csv: null
-      segmentations_dir: null      # AI model outputs, one subfolder per patient (e.g. results/<run id>/AIseg)
+      segmentations_dir: null      # a Segment output folder: pre-derived structures, for "segmented" ones (seg.tracker)
     compute:
       device: cpu                  # cpu | gpu
     model:
       name: Xerostomia (grade 2+)  # ROE model name
       file: /path/to/Xerostomia (grade 2+).json   # filled in automatically for built-in models
+      hyperparameters: {timeMonths: 24}   # only for models that have them (modeling.apply_model.listHyperParams)
     segment:
       ai_models: [CT_HeadAndNeck_OARs]   # AI models to run (cerr.ai_models names)
       install_dir: /models               # required if ai_models is not empty
     structures:
       Parotids: {source: existing, name: Parotid_Total}
-      Oral cavity: {source: derive}
+      Oral cavity: {source: derive}           # made by a Segment run, with its registered recipe
+      Submandibular glands: {source: segmented}   # already made. The Model step reads both from input.segmentations_dir
 """
 
 import hashlib
 import json
 import os
+from pathlib import Path
+
 import yaml
 
 from cerr.roe import dosimetric_models as doseModels
 from cerr.ai_models import install_utils
 
 from validate.core.data_capsule import DataCapsule
+from validate.core.valid_settings import (TOP_LEVEL_KEYS, GUI_KEYS, PIPELINE_UNIT_KEYS, PIPELINE_FILES,
+                                          RAW_DATA_FORMATS, START_FROM_VALUES, DEVICE_VALUES, STRUCTURE_SOURCES) # VALID FIELDS AND SETTINGS
 
 
-# VALID FIELDS AND SETTINGS
 FILE_NAME = "analysis.yaml"
 
-PIPELINE_KEYS = {"input", "compute", "model", "segment", "structures"}
-
-# Each GUI's section: its allowed keys, the keys a run requires, the keys naming input files (their
-# SHA-256 is part of the settings hash), and whether its runs use the pipeline sections (validate.run).
-GUI_SECTIONS = {
-    "ril": {"keys": {"center_id", "model", "validation_level", "input_data", "fractionation_correction",
-                     "alpha_beta_gy", "subpopulation"},
-            "required": ("center_id", "model", "validation_level", "input_data", "fractionation_correction"),
-            "files": ("input_data",),
-            "pipeline": False},
-    "xerostomia": {"keys": {"center_id", "stage", "data_dir", "predictors_csv", "plan_info_csv"},
-                   "required": ("center_id", "stage", "data_dir", "predictors_csv"),
-                   "files": ("predictors_csv", "plan_info_csv"),
-                   "pipeline": True},
-}
-TOP_LEVEL_KEYS = PIPELINE_KEYS | {"gui"} | set(GUI_SECTIONS)
-# Pipeline input files whose SHA-256 is part of the settings hash
-PIPELINE_FILES = ("predictors_csv", "plan_structures_csv", "outcomes_csv")
-SECTION_KEYS = {
-    "input": {"start_from", "data_dir", "predictors_csv", "plan_structures_csv", "outcomes_csv",
-              "segmentations_dir"},
-    "compute": {"device"},
-    "model": {"name", "file"},
-    "segment": {"ai_models", "install_dir"},
-}
-RAW_DATA_FORMATS = ("dicom", "nifti", "nrrd")
-START_FROM_VALUES = RAW_DATA_FORMATS + ("predictors",)
-DEVICE_VALUES = ("cpu", "gpu")
-STRUCTURE_SOURCES = ("existing", "derive")
-
-# The settings each pipeline tab's results depend on (see tabSettings).
-TAB_SETTINGS = {
-    "segment": {"input": ("start_from", "data_dir", "plan_structures_csv"), "compute": ("device",),
-                "segment": ("ai_models", "install_dir")},
-    "model": {"input": None, "structures": None},
-}
-
+#=================================
+# Validate the settings
+#=================================
 
 def checkSettings(analysisDict, complete=True):
     """Check analysis.yaml's contents.
@@ -101,33 +69,41 @@ def checkSettings(analysisDict, complete=True):
     # Unknown keys
     for key in sorted(set(analysisDict) - TOP_LEVEL_KEYS):
         problems.append(f"Unknown key '{key}'.")
-    for section, allowedKeys in SECTION_KEYS.items():
+    for section, allowedKeys in PIPELINE_UNIT_KEYS.items():
         sectionDict = analysisDict.get(section)
         if isinstance(sectionDict, dict):
             for key in sorted(set(sectionDict) - allowedKeys):
                 problems.append(f"Unknown key '{section}.{key}'.")
 
     gui = analysisDict.get("gui")
-    problems += _guiProblems(analysisDict, gui, complete)
-    usesPipeline = gui not in GUI_SECTIONS or GUI_SECTIONS[gui]["pipeline"]
-    if usesPipeline or any(analysisDict.get(section) for section in PIPELINE_KEYS):
-        problems += _pipelineProblems(analysisDict, complete and usesPipeline)
+    problems += _checkGuiSection(analysisDict, gui, complete)
+    guiInputs = GUI_KEYS[gui]["inputs"] if gui in GUI_KEYS else ()
+    problems += _checkPipelineSection(analysisDict, complete, gui, guiInputs)
 
     if problems:
         raise ValueError("Invalid analysis.yaml:\n  - " + "\n  - ".join(problems))
 
 
-def _guiProblems(analysisDict, gui, complete):
-    """Problems with the gui key and the GUI's section."""
+def _checkGuiSection(analysisDict, gui, complete):
+    """Records issues with the gui key and the GUI's section.
+
+    Args:
+        analysisDict (dict): the settings.
+        gui (str or None): the settings' gui key.
+        complete (bool): see checkSettings.
+
+    Returns:
+        list[str]: the problems found.
+    """
     problems = []
-    if gui is not None and gui not in GUI_SECTIONS:
-        return [f"gui must be one of {sorted(GUI_SECTIONS)}, got {gui!r}."]
-    for other in sorted(set(GUI_SECTIONS) - {gui}):
+    if gui is not None and gui not in GUI_KEYS:
+        return [f"gui must be one of {sorted(GUI_KEYS)}, got {gui!r}."]
+    for other in sorted(set(GUI_KEYS) - {gui}):
         if other in analysisDict:
             problems.append(f"Section '{other}' applies to gui: {other} only.")
     if gui is None:
         return problems
-    spec = GUI_SECTIONS[gui]
+    spec = GUI_KEYS[gui]
     section = analysisDict.get(gui)
     if section is None:
         section = {}
@@ -142,8 +118,19 @@ def _guiProblems(analysisDict, gui, complete):
     return problems
 
 
-def _pipelineProblems(analysisDict, complete):
-    """Problems with the pipeline sections (input, compute, model, segment, structures)."""
+def _checkPipelineSection(analysisDict, complete, gui=None, guiInputs=()):
+    """Records issues with the pipeline sections (input, compute, model, segment, structures), including
+    the input keys the GUI's runs require (guiInputs).
+
+    Args:
+        analysisDict (dict): the settings.
+        complete (bool): see checkSettings.
+        gui (str or None): the settings' gui key, named in the messages.
+        guiInputs (iterable of str): the input keys the GUI's runs require.
+
+    Returns:
+        list[str]: the problems found.
+    """
     problems = []
     inputs = analysisDict.get("input") or {}
     compute = analysisDict.get("compute") or {}
@@ -183,6 +170,11 @@ def _pipelineProblems(analysisDict, complete):
     elif startFrom in RAW_DATA_FORMATS:
         if complete and inputs.get("data_dir") is None:
             problems.append(f"input.data_dir is required when start_from is {startFrom!r}.")
+    checkedAbove = {"data_dir"} if startFrom in RAW_DATA_FORMATS else {"predictors_csv"} \
+        if startFrom == "predictors" else set()
+    for key in guiInputs:
+        if complete and key not in checkedAbove and inputs.get(key) in (None, ""):
+            problems.append(f"input.{key} is required for gui: {gui}.")
 
     # AI models
     aiModels = segment.get("ai_models") or []
@@ -203,32 +195,14 @@ def _pipelineProblems(analysisDict, complete):
         if source not in STRUCTURE_SOURCES:
             problems.append(f"structures.{structName}.source must be one of "
                             f"{list(STRUCTURE_SOURCES)}, got {source!r}.")
+    segmented = [name for name, recipe in structures.items() if (recipe or {}).get("source") == "segmented"]
+    if complete and segmented and not inputs.get("segmentations_dir"):
+        problems.append(f"input.segmentations_dir is required for 'segmented' structures ({', '.join(segmented)}).")
     return problems
 
-
-def toAnalysisDict(dataCapsule):
-    """Returns the analysis-level fields of dataCapsule.
-    """
-    model = dict(dataCapsule.model)
-    if not model.get("file"):
-        model["file"] = doseModels.mapModelToFile(model["name"])
-
-    analysisDict = {
-        "input": {
-            "start_from": dataCapsule.start_from,
-            "data_dir": dataCapsule.cohort_dir,
-            "predictors_csv": dataCapsule.predictors_csv,
-            "plan_structures_csv": dataCapsule.plan_structures_csv,
-            "outcomes_csv": dataCapsule.outcomes_csv,
-        },
-        "compute": {"device": dataCapsule.device},
-        "model": {"name": model.get("name"), "file": model["file"]},
-        "segment": {"ai_models": list(dataCapsule.ai_models), "install_dir": dataCapsule.ai_install_dir},
-        "structures": dataCapsule.structures,
-    }
-    return analysisDict
-
-
+#=================================
+# Load/save settings
+#=================================
 def readSettings(analysisDir):
     """Return the settings in analysisDir's analysis.yaml, or None if there are none yet.
 
@@ -277,25 +251,58 @@ def saveSettings(analysisDict, analysisDir):
     return path
 
 
-def tabSettings(analysisDict, tab):
-    """The part of the settings a tab's results depend on (see TAB_SETTINGS).
-
-    Args:
-        analysisDict (dict): the analysis settings.
-        tab (str): "segment" or "model".
+def sampleSettingsDir():
+    """Path to the folder of sample settings files (tutorials/sample_settings).
 
     Returns:
-        dict: {section: {key: value}} or {section: whole section}.
+        str: the folder's path.
     """
-    selected = {}
-    for section, keys in TAB_SETTINGS[tab].items():
-        sectionDict = (analysisDict or {}).get(section) or {}
-        selected[section] = sectionDict if keys is None else {key: sectionDict.get(key) for key in keys}
-    return selected
+    return str(Path(__file__).resolve().parents[2] / "tutorials" / "sample_settings")
+
+
+#=======================================
+# Settings <===> DataCapsule
+#======================================
+def toAnalysisDict(dataCapsule):
+    """Returns the analysis-level fields of dataCapsule.
+
+    Args:
+        dataCapsule (DataCapsule): analysis-level settings.
+
+    Returns:
+        dict: the input, compute, model, segment and structures sections of analysis.yaml.
+    """
+    model = dict(dataCapsule.model)
+    if not model.get("file"):
+        model["file"] = doseModels.mapModelToFile(model["name"])
+
+    analysisDict = {
+        "input": {
+            "start_from": dataCapsule.start_from,
+            "data_dir": dataCapsule.cohort_dir,
+            "predictors_csv": dataCapsule.predictors_csv,
+            "plan_structures_csv": dataCapsule.plan_structures_csv,
+        },
+        "compute": {"device": dataCapsule.device},
+        "model": {"name": model.get("name"), "file": model["file"]},
+        "segment": {"ai_models": list(dataCapsule.ai_models), "install_dir": dataCapsule.ai_install_dir},
+        "structures": dataCapsule.structures,
+    }
+    return analysisDict
 
 
 def toDataCapsule(path):
-    """Read and translate analysis.yaml into DataCapsule."""
+    """Read and translate analysis.yaml into DataCapsule.
+
+    Args:
+        path (str): path to analysis.yaml.
+
+    Returns:
+        DataCapsule: analysis-level settings, with no patients yet.
+
+    Raises:
+        ValueError: the settings are incomplete or invalid (see checkSettings).
+    """
     with open(path, "r") as f:
         analysisDict = yaml.safe_load(f)
     checkSettings(analysisDict)
@@ -309,11 +316,13 @@ def toDataCapsule(path):
         cohort_dir=inputs.get("data_dir"),
         predictors_csv=inputs.get("predictors_csv"),
         plan_structures_csv=inputs.get("plan_structures_csv"),
-        outcomes_csv=inputs.get("outcomes_csv"),
         structures=analysisDict.get("structures") or {},
     )
 
 
+#=======================================
+# Provenance
+#======================================
 def analysisHash(path):
     """Return the SHA-256 of analysis.yaml's exact bytes, for run_log.yaml.
 
@@ -328,18 +337,16 @@ def analysisHash(path):
 
 
 def inputFileHashes(analysisDict):
-    """SHA-256 of each input file the settings name (GUI_SECTIONS files, PIPELINE_FILES).
+    """SHA-256 of each input file the settings name (PIPELINE_FILES in the input section).
+
+    Args:
+        analysisDict (dict or None): the settings.
 
     Returns:
         dict: {"<section>.<key>": SHA-256, or None if the file doesn't exist}, for each key given.
     """
-    named = {}
-    gui = (analysisDict or {}).get("gui")
-    if gui in GUI_SECTIONS:
-        section = analysisDict.get(gui) or {}
-        named.update({f"{gui}.{key}": section.get(key) for key in GUI_SECTIONS[gui]["files"]})
     inputs = (analysisDict or {}).get("input") or {}
-    named.update({f"input.{key}": inputs.get(key) for key in PIPELINE_FILES})
+    named = {f"input.{key}": inputs.get(key) for key in PIPELINE_FILES}
     return {key: _fileSha256(path) if path and os.path.isfile(path) else None
             for key, path in named.items() if path}
 

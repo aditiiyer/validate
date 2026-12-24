@@ -814,8 +814,8 @@ wheels = [
 
 [[package]]
 name = "pycerr"
-version = "2.5.5.dev31"
-source = { git = "https://github.com/aditiiyer/pyCERR.git?branch=roe-models#5aa8b1b486539a183b5dcf35e31cb797ed6a9a12" }
+version = "2.5.5.dev32"
+source = { git = "https://github.com/aditiiyer/pyCERR.git?branch=roe-models#e313198ef8fc0b430604e28cdcedec18f2e62f87" }
 dependencies = [
     { name = "h5py" },
     { name = "ipywidgets" },

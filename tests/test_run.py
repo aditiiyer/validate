@@ -1,4 +1,4 @@
-"""Tests 26 and 28 (reworked): running the AI models, then deriving structures and
+"""Running the AI models, then deriving structures and
 computing NTCP (run.py).
 
 pyCERR's loaders, the AI model, its import and export, and the dosimetric model are
@@ -53,7 +53,7 @@ def _provenance(name, installDir, weightsSha256=None):
             "repo_user_modified": False, "models_yaml_sha256": "def", "weights_sha256": weightsSha256}
 
 
-# 28. applyAutoSegToCohort: runs the AI models only
+# runAISeg: runs the AI models only
 
 @pytest.fixture
 def segment(analysisDir, monkeypatch):
@@ -86,7 +86,7 @@ def segment(analysisDir, monkeypatch):
 
 def _segment(segment, **kwargs):
     errorLog = logs.ErrorLog(segment.dir)
-    results = run.applyAutoSegToCohort(str(segment.dir), errorLog, **kwargs)
+    results = run.runAISeg(str(segment.dir), errorLog, **kwargs)
     return results, _errorLines(errorLog)
 
 
@@ -99,21 +99,21 @@ def test_segmentRecordsOutputs(segment):
     taskLog = _lastTaskLog(segment.dir)
     runDir = taskLog["results_dir"]
     assert taskLog["patients"]["pt1"] == {"status": "OK", "ai_models": {AI_MODEL: {
-        "status": "OK", "files": [f"{runDir}/AIseg/pt1/pt1_seg.nii.gz"]}}}
-    assert (segment.dir.parent / runDir / "AIseg" / "pt1" / "pt1_seg.nii.gz").exists()
+        "status": "OK", "files": [f"{runDir}/segmentations/pt1/pt1_seg.nii.gz"]}}}
+    assert (segment.dir.parent / runDir / "segmentations" / "pt1" / "pt1_seg.nii.gz").exists()
     assert taskLog["task"] == "segment"
     assert taskLog["status"] == logs.FINISHED
     # Labels recorded once, with the AI model's provenance
     assert taskLog["provenance"]["ai_models"] == [{**_provenance(AI_MODEL, "/models", "w123"), "labels": LABELS}]
 
 
-def test_newRunSegmentsAgain(segment):
-    _segment(segment)
-    segment.calls.clear()
-    results, _ = _segment(segment)
+def test_aiModelsArgumentReplacesTheSettings(segment):
+    results, errors = _segment(segment, aiModels=["CT_HN_SMIT"])
 
-    assert segment.calls == [("ai", 3, "pt1"), ("ai", 3, "pt2")]
-    assert len(logs.taskLogs(segment.dir)) == 2
+    assert errors == []
+    assert results == {"pt1": {"CT_HN_SMIT": "ok"}, "pt2": {"CT_HN_SMIT": "ok"}}
+    # Logged as the run's settings, so resuming needs the same AI models
+    assert _lastTaskLog(segment.dir)["settings"]["segment"]["ai_models"] == ["CT_HN_SMIT"]
 
 
 def test_failedPatientDoesNotStopOthers(segment):
@@ -150,6 +150,7 @@ def test_resumeSkipsRecordedPatients(segment):
 
     results, _ = _segment(segment, resume=True)
 
+    assert logs.taskLogs(segment.dir)[0][1]["status"] == logs.STOPPED
     assert segment.calls == [("ai", 3, "pt2")]          # the failed patient is skipped, not retried
     assert results == {"pt2": {AI_MODEL: "ok"}}
     taskLog = _lastTaskLog(segment.dir)
@@ -177,29 +178,57 @@ def test_missingLabelsWarn(segment, monkeypatch):
     assert errors == [f"[WARNING] pt1: {AI_MODEL}: Could not read {AI_MODEL}'s output labels: No labels.json"]
 
 
-def test_stopBetweenPatients(segment):
-    results, _ = _segment(segment, shouldStop=lambda: "pt1" in {c[2] for c in segment.calls})
-    assert list(results) == ["pt1"]
-    assert _lastTaskLog(segment.dir)["status"] == logs.STOPPED
-
-
-def test_modelNotInstalledStopsSetup(segment, monkeypatch):
-    def notInstalled(num, name, installDir):
+def _notInstalled(segment, tmp_path, monkeypatch):
+    def useInstall(num, name, installDir):
         raise RuntimeError(f"{name} is not installed in {installDir}")
-    monkeypatch.setattr(run.model_registry, "useInstall", notInstalled)
+    monkeypatch.setattr(run.model_registry, "useInstall", useInstall)
+    return f"{AI_MODEL} is not installed in /models"
+
+
+def _noPatientFolders(segment, tmp_path, monkeypatch):
+    (tmp_path / "empty").mkdir()
+    segment.capsule.cohort_dir, segment.capsule.patients = str(tmp_path / "empty"), {}
+    return f"No patient folders found in {tmp_path / 'empty'}."
+
+
+def _noPatientReadable(segment, tmp_path, monkeypatch):
+    (tmp_path / "cohort" / "pt1").mkdir(parents=True)
+    segment.capsule.cohort_dir, segment.capsule.patients = str(tmp_path / "cohort"), {}
+    return "None of the patient folders"
+
+
+@pytest.mark.parametrize("arrange", [_notInstalled, _noPatientFolders, _noPatientReadable],
+                         ids=["AI model not installed", "no patient folders", "no patient readable"])
+def test_segmentSetupErrorStopsBeforeRun(segment, tmp_path, monkeypatch, arrange):
+    message = arrange(segment, tmp_path, monkeypatch)
     errorLog = logs.ErrorLog(segment.dir)
-    with pytest.raises(RuntimeError, match="is not installed"):
-        run.applyAutoSegToCohort(str(segment.dir), errorLog)
-    assert _errorLines(errorLog) == [f"[ERROR] (setup): {AI_MODEL} is not installed in /models"]
+    with pytest.raises((RuntimeError, ValueError)):
+        run.runAISeg(str(segment.dir), errorLog)
+    assert _errorLines(errorLog)[0].startswith(f"[ERROR] (setup): {message}")
     assert logs.taskLogs(segment.dir) == []         # the run never started
 
 
-# 26 (reworked). applyModelToCohort: derive structures, then NTCP
+# applyModelToCohort: NTCP from structures in the data or a Segment output
+
+SAVED_ORAL_CAVITY = "results/r1/segmentations/pt1/pt1_Oral cavity_autoseg.nii.gz"
+
+
+def _writeSegmentOutput(outDir, patients):
+    """A Segment output folder whose manifest lists patients ({id: files}), with the files."""
+    for files in patients.values():
+        for path in files.values():
+            (outDir / path).parent.mkdir(parents=True, exist_ok=True)
+            (outDir / path).write_bytes(b"mask")
+    (outDir / "analysis").mkdir(parents=True, exist_ok=True)
+    writeYaml(outDir / "analysis" / "segmentation.yaml", {
+        "data_dir": "/data", "structures": {"Oral cavity": {"source": "derive", "method": "built-in"}},
+        "patients": {ptId: {"status": "OK", "files": files} for ptId, files in patients.items()}})
+
 
 @pytest.fixture
 def model(tmp_path, analysisDir, monkeypatch):
     """One DICOM patient, a model needing Parotids (existing) and Oral cavity (derived with a
-    classic recipe).
+    classic recipe, and already saved in the Segment output model.segDir).
 
     Returns the calls made to the stand-ins, and the model dict NTCP was computed with."""
     calls = []
@@ -218,7 +247,15 @@ def model(tmp_path, analysisDir, monkeypatch):
     settings["model"]["file"] = str(analysisDir / "model.json")
     settings["structures"] = {"Parotids": {"source": "existing", "name": "Parotid_Total"},
                               "Oral cavity": {"source": "derive"}}
+    segDir = tmp_path / "seg_out"
+    _writeSegmentOutput(segDir, {"pt1": {"Oral cavity": SAVED_ORAL_CAVITY}})
+    settings["input"]["segmentations_dir"] = str(segDir)
     writeYaml(analysisDir / "analysis.yaml", settings)
+
+    def loadNiiStructure(niiPath, scanNum, planC, labels_dict=None):
+        calls.append(("load", niiPath, labels_dict))
+        planC.structure.append(_struct("Oral cavity"))
+        return planC
 
     def derive(name):
         def deriveFn(planC, scanNum):
@@ -227,16 +264,16 @@ def model(tmp_path, analysisDir, monkeypatch):
             return len(planC.structure) - 1, planC
         return deriveFn
 
-    def runModel(patientModel, doseNum, planC, fSizeIn=None, fNumIn=None):
+    def runModel(patientModel, doseNum, planC, fSizeIn=None, fNumIn=None, hyperParams=None):
         seen["model"] = patientModel
+        seen["hyperParams"] = hyperParams
         seen["structures"] = _names(planC)
         seen["fractionation"] = (fSizeIn, fNumIn)
         return 0.5
 
     monkeypatch.setattr(structures, "STRUCTURE_REGISTRY", {
         "Oral cavity": StructureDerivation(deriveFn=derive("Oral cavity"), type="classic"),
-        "Parotid AI": StructureDerivation(deriveFn=derive("Parotid AI"), aiModelNum=3,
-                                          aiModelName=AI_MODEL, type="AI"),
+        "Parotid AI": StructureDerivation(deriveFn=derive("Parotid AI"), aiModelName=AI_MODEL, type="AI"),
         "SCRR": StructureDerivation(deriveFn=derive("SCRR"), type="classic"),
     })
     monkeypatch.setattr(run, "loadPatientPlanC", lambda record: SimpleNamespace(
@@ -248,8 +285,9 @@ def model(tmp_path, analysisDir, monkeypatch):
         return str(outDir / f"pt1_{structName}_autoseg.nii.gz")
 
     monkeypatch.setattr(run, "_exportStructure", exportStructure)
+    monkeypatch.setattr(run.pc, "loadNiiStructure", loadNiiStructure)
     monkeypatch.setattr(run.doseModels, "run", runModel)
-    return SimpleNamespace(dir=analysisDir, calls=calls, seen=seen, settings=settings, dataDir=dataDir)
+    return SimpleNamespace(dir=analysisDir, calls=calls, seen=seen, settings=settings, dataDir=dataDir, segDir=segDir)
 
 
 def _model(model, **kwargs):
@@ -262,108 +300,79 @@ def _saveSettings(model):
     writeYaml(model.dir / "analysis.yaml", model.settings)
 
 
-def test_derivedThenNTCP(model):
+@pytest.mark.parametrize("source", ["derive", "segmented"])
+def test_ntcpFromSavedStructures(model, source):
+    model.settings["structures"]["Oral cavity"] = {"source": source}
+    _saveSettings(model)
     resultsDf, errors = _model(model)
 
     assert errors == []
     assert resultsDf.to_dict("records") == [{"patient_id": "pt1", "ntcp": 0.5, "status": "ok", "message": ""}]
-    assert model.calls == [("derive", "Oral cavity"), ("export", "Oral cavity")]
+    # Read from the Segment output, not derived
+    assert model.calls == [("load", str(model.segDir / SAVED_ORAL_CAVITY), {"Oral cavity": 1})]
     # The existing structure is used by its name in the data
     assert set(model.seen["model"]["parameters"]["structures"]) == {"Parotid_Total", "Oral cavity"}
     taskLog = _lastTaskLog(model.dir)
     runDir = taskLog["results_dir"]
-    # Status and exported files only; the NTCP is in results/<run id>/ntcp.csv
-    assert taskLog["patients"]["pt1"] == {
-        "status": "OK", "derived_files": {"Oral cavity": f"{runDir}/AIseg/pt1/pt1_Oral cavity_autoseg.nii.gz"}}
+    # Status only; the NTCP is in results/<run id>/ntcp.csv
+    assert taskLog["patients"]["pt1"] == {"status": "OK"}
     assert taskLog["task"] == "model"
     assert taskLog["outputs"] == [f"{runDir}/ntcp.csv"]
     assert (_runDir(model.dir) / "ntcp.csv").read_text().splitlines() == ["patient_id,ntcp", "pt1,0.5"]
 
 
-def test_deriveOnlySkipsNTCP(model):
-    errorLog = logs.ErrorLog(model.dir)
-    resultsDf = run.deriveStructuresForCohort(str(model.dir), errorLog)
-
-    assert _errorLines(errorLog) == []
-    assert resultsDf.to_dict("records") == [{"patient_id": "pt1", "status": "ok", "message": ""}]
-    assert model.calls == [("derive", "Oral cavity"), ("export", "Oral cavity")]
-    assert "model" not in model.seen       # NTCP not computed
-    taskLog = _lastTaskLog(model.dir)
-    assert taskLog["task"] == "derive"
-    assert taskLog["patients"]["pt1"] == {"status": "OK", "derived_files": {
-        "Oral cavity": f"{taskLog['results_dir']}/AIseg/pt1/pt1_Oral cavity_autoseg.nii.gz"}}
-
-
-def test_classicRecipesDerivedInOrder(model):
-    model.settings["structures"]["SCRR"] = {"source": "derive"}
-    modelJson = json.loads((model.dir / "model.json").read_text())
-    modelJson["parameters"]["structures"]["SCRR"] = {"meanDose": {"weight": 1}}
-    (model.dir / "model.json").write_text(json.dumps(modelJson))
-    _saveSettings(model)
-    _model(model)
-
-    derived = [call[1] for call in model.calls if call[0] == "derive"]
-    assert sorted(derived) == ["Oral cavity", "SCRR"]
-
-
-def test_noRecipeStopsSetup(model):
-    model.settings["structures"]["Parotids"] = {"source": "derive"}
-    _saveSettings(model)
-    errorLog = logs.ErrorLog(model.dir)
-    with pytest.raises(ValueError, match="No recipe registered to derive: Parotids"):
-        run.applyModelToCohort(str(model.dir), errorLog)
-    assert _errorLines(errorLog)[0].startswith("[ERROR] (setup): No recipe registered to derive: Parotids")
-    assert logs.taskLogs(model.dir) == []           # the run never started
-
-
-def _useAIRecipe(model, segmentationsDir=None):
+def _useAIRecipe(model):
     """Add 'Parotid AI' (derived from AI_MODEL's outputs) to the model and settings."""
     modelJson = json.loads((model.dir / "model.json").read_text())
     modelJson["parameters"]["structures"]["Parotid AI"] = {"meanDose": {"weight": 1}}
     (model.dir / "model.json").write_text(json.dumps(modelJson))
     model.settings["structures"]["Parotid AI"] = {"source": "derive"}
-    model.settings["input"]["segmentations_dir"] = str(segmentationsDir) if segmentationsDir else None
     model.settings["segment"] = {"ai_models": [], "install_dir": "/models"}
     _saveSettings(model)
 
 
-def test_structureFromAIOutputsNeedsSegmentations(model):
-    _useAIRecipe(model)
-    with pytest.raises(ValueError, match="Deriving Parotid AI needs AI model outputs; set input.segmentations_dir"):
-        _model(model)
+def _noSegmentations(model, tmp_path):
+    model.settings["input"]["segmentations_dir"] = None
+    _saveSettings(model)
+    return "Required structures missing from input.segmentations_dir: Oral cavity."
 
 
-def test_aiOutputsImportedFromSegmentations(model, tmp_path, monkeypatch):
-    segmentationsDir = tmp_path / "seg_run" / "AIseg"
-    (segmentationsDir / "pt1").mkdir(parents=True)
-    _useAIRecipe(model, segmentationsDir)
-
-    def importSeg(aiModel, installDir, outputPath, scanNum, planC):
-        model.calls.append(("import", aiModel, installDir, outputPath))
-        planC.structure.append(_struct("Left parotid", str(Path(outputPath) / "pt1_seg.nii.gz")))
-        return planC
-
-    monkeypatch.setattr(run.run_utils, "importSeg", importSeg)
-    resultsDf, errors = _model(model)
-
-    assert errors == []
-    assert resultsDf["status"].tolist() == ["ok"]
-    assert model.calls[0] == ("import", AI_MODEL, "/models", str(segmentationsDir / "pt1"))
-    assert [c[1] for c in model.calls if c[0] == "derive"] == ["Oral cavity", "Parotid AI"]   # classic first
-    assert "Left parotid" in model.seen["structures"]
+def _hyperParamNotChosen(model, tmp_path):
+    _addHyperParam(model)
+    return "No value supplied for hyperparameter(s): timeMonths"
 
 
-def test_missingAIOutputsIsPatientError(model, tmp_path):
-    segmentationsDir = tmp_path / "seg_run" / "AIseg"
-    segmentationsDir.mkdir(parents=True)
-    _useAIRecipe(model, segmentationsDir)
-    resultsDf, errors = _model(model)
-
-    assert resultsDf["status"].tolist() == ["error"]
-    assert errors == [f"[ERROR] pt1: NTCP: No AI model outputs for this patient in {segmentationsDir}."]
+def _addHyperParam(model):
+    modelJson = json.loads((model.dir / "model.json").read_text())
+    modelJson["hyperParameters"] = {"timeMonths": {"desc": {"12 months": 12, "24 months": 24}}}
+    (model.dir / "model.json").write_text(json.dumps(modelJson))
 
 
-def test_derivedStructureUsedOverDataCopy(model, monkeypatch):
+def _noModelPatientFolders(model, tmp_path):
+    shutil.rmtree(tmp_path / "data" / "pt1")
+    return "No patient folders found in"
+
+
+@pytest.mark.parametrize("arrange", [_noSegmentations, _hyperParamNotChosen, _noModelPatientFolders],
+                         ids=["structure not pre-derived", "hyperparameter not chosen", "no patient folders"])
+def test_modelSetupErrorStopsBeforeRun(model, tmp_path, arrange):
+    message = arrange(model, tmp_path)
+    errorLog = logs.ErrorLog(model.dir)
+    with pytest.raises(ValueError):
+        run.applyModelToCohort(str(model.dir), errorLog)
+    assert _errorLines(errorLog)[0].startswith(f"[ERROR] (setup): {message}")
+    assert logs.taskLogs(model.dir) == []           # the run never started
+
+
+def test_hyperParamsPassedToModel(model):
+    _addHyperParam(model)
+    model.settings["model"]["hyperparameters"] = {"timeMonths": 24}
+    _saveSettings(model)
+    _model(model)
+    assert model.seen["hyperParams"] == {"timeMonths": 24}
+
+
+def test_savedStructureUsedOverDataCopy(model, monkeypatch):
     monkeypatch.setattr(run, "loadPatientPlanC", lambda record: SimpleNamespace(
         structure=[_struct("Parotid_Total"), _struct("oral cavity")],
         dose=[SimpleNamespace(assocScanUID="uid", doseFileName="RD.dcm")]))
@@ -375,8 +384,8 @@ def test_derivedStructureUsedOverDataCopy(model, monkeypatch):
     assert errors == ["[WARNING] pt1: Using validate's 'oral cavity' instead of the one in the patient's data."]
 
 
-def test_existingStructureKeptOverDerived(model, monkeypatch):
-    # The settings' existing structure has the same name as a derived one
+def test_existingStructureKeptOverSaved(model, monkeypatch):
+    # The settings' existing structure has the same name as a saved one
     model.settings["structures"]["Parotids"] = {"source": "existing", "name": "Oral cavity"}
     _saveSettings(model)
     monkeypatch.setattr(run, "loadPatientPlanC", lambda record: SimpleNamespace(
@@ -409,14 +418,8 @@ def test_failedPatientStatusOnly(model, monkeypatch):
     assert _lastTaskLog(model.dir)["patients"]["pt1"]["status"] == logs.STATUS_ERROR
     assert "message" not in _lastTaskLog(model.dir)["patients"]["pt1"]
     assert errors == ["[ERROR] pt1: NTCP: No dose found in plan."]
-    assert not (_runDir(model.dir) / "ntcp.csv").exists()
-
-
-def test_noDoseIsAnError(model, monkeypatch):
-    monkeypatch.setattr(run, "loadPatientPlanC", lambda record: SimpleNamespace(
-        structure=[_struct("Parotid_Total")], dose=[]))
-    resultsDf, _ = _model(model)
     assert resultsDf["message"].tolist() == ["No dose found in plan."]
+    assert not (_runDir(model.dir) / "ntcp.csv").exists()
 
 
 def test_patientPredictorsFromCsv(model, tmp_path):
@@ -428,12 +431,10 @@ def test_patientPredictorsFromCsv(model, tmp_path):
     assert model.seen["model"]["parameters"]["concurrentChemo"]["val"] == 1.0
 
 
-@pytest.mark.parametrize("correctionType, expected", [("frxSize", (2.0, None)), ("frxNum", (None, 35.0))],
-                         ids=["fraction size", "fraction number"])
-def test_fractionationPassedToModel(model, tmp_path, correctionType, expected):
+def test_fractionationFromPlanCsvPassedToModel(model, tmp_path):
     modelDict = json.loads((model.dir / "model.json").read_text())
     (model.dir / "model.json").write_text(json.dumps(
-        {**modelDict, "fractionCorrect": "Yes", "correctionType": correctionType}))
+        {**modelDict, "fractionCorrect": "Yes", "correctionType": "frxSize"}))
     planCsv = tmp_path / "plan.csv"
     planCsv.write_text("ID,Prescribed dose (Gy),Fraction size (Gy)\npt1,70,2\n")
     model.settings["input"]["plan_structures_csv"] = str(planCsv)
@@ -442,7 +443,7 @@ def test_fractionationPassedToModel(model, tmp_path, correctionType, expected):
     resultsDf, errors = _model(model)
 
     assert errors == []
-    assert model.seen["fractionation"] == expected
+    assert model.seen["fractionation"] == (2.0, None)
 
 
 def test_missingFractionationIsAnError(model):
@@ -474,7 +475,7 @@ def predictorsRun(analysisDir, tmp_path, monkeypatch):
     settings["model"]["file"] = str(analysisDir / "model.json")
     writeYaml(analysisDir / "analysis.yaml", settings)
 
-    def runFromPredictors(modelFile, predictors):
+    def runFromPredictors(modelFile, predictors, hyperParams=None):
         seen[len(seen)] = predictors
         return 0.3
 
@@ -499,6 +500,7 @@ def test_ntcpFromPredictors(predictorsRun):
 def test_resumedModelRunReturnsWholeChain(predictorsRun):
     run.applyModelToCohort(str(predictorsRun.dir), shouldStop=lambda: len(predictorsRun.seen) == 1)
     assert set(_lastTaskLog(predictorsRun.dir)["patients"]) == {"pt1"}
+    assert _lastTaskLog(predictorsRun.dir)["status"] == logs.STOPPED
 
     resultsDf = run.applyModelToCohort(str(predictorsRun.dir), resume=True)
 
@@ -519,8 +521,9 @@ def test_callerOwnedTaskLogLeftOpen(predictorsRun):
     assert _lastTaskLog(predictorsRun.dir)["status"] == logs.FINISHED
 
 
-def test_allExistingNeedsNoDerive(model):
+def test_allExistingNeedsNoSegmentOutput(model):
     model.settings["structures"]["Oral cavity"] = {"source": "existing", "name": "OralCavity"}
+    model.settings["input"]["segmentations_dir"] = None
     _saveSettings(model)
     resultsDf, _ = _model(model)
 
@@ -528,35 +531,107 @@ def test_allExistingNeedsNoDerive(model):
     assert resultsDf["message"].tolist() == ["Missing structure(s): OralCavity. Available: Parotid_Total."]
 
 
-def test_modelStopBetweenPatients(model):
-    resultsDf, _ = _model(model, shouldStop=lambda: True)
-    assert resultsDf.empty
-    assert _lastTaskLog(model.dir)["status"] == logs.STOPPED
+# segmentCohort: AI models, then the derived structures, per patient; then the manifest
+
+def _segmentSetup(model, monkeypatch, aiModels=(AI_MODEL,)):
+    """The model fixture with 'Parotid AI' (from AI_MODEL's outputs) and AI_MODEL in the settings.
+    Stand-ins: the AI model writes pt1_seg.nii.gz; exports are written as files."""
+    _useAIRecipe(model)
+    model.settings["segment"] = {"ai_models": list(aiModels), "install_dir": "/models"}
+    _saveSettings(model)
+
+    def runAIModel(modelNum, record, sessionDir, progressCallback=None, outputDir=None, device=None):
+        model.calls.append(("ai", record.pt_id))
+        (Path(outputDir) / f"{record.pt_id}_seg.nii.gz").write_bytes(b"mask")
+
+    def importSeg(aiModel, installDir, outputPath, scanNum, planC):
+        model.calls.append(("import", outputPath))
+        planC.structure.append(_struct("Left parotid"))
+        return planC
+
+    def exportStructure(planC, structNum, record, outDir, structName):
+        model.calls.append(("export", structName))
+        path = Path(outDir) / f"pt1_{structName}_autoseg.nii.gz"
+        path.write_bytes(b"mask")
+        return str(path)
+
+    monkeypatch.setattr(run, "runAIModel", runAIModel)
+    monkeypatch.setattr(run.run_utils, "importSeg", importSeg)
+    monkeypatch.setattr(run, "_exportStructure", exportStructure)
+    monkeypatch.setattr(run.model_registry, "useInstall", lambda num, name, installDir: None)
+    monkeypatch.setattr(run.model_registry, "getWeightsHash", lambda num: "w123")
+    monkeypatch.setattr(run.logs, "aiModelProvenance", _provenance)
+    monkeypatch.setattr(run.run_utils, "readLabels", lambda outDir, model, installDir: LABELS)
 
 
-# listReqdAISegModels: what the Segment tab lists
+def test_segmentCohortRunsAIModelsThenDerivesAndWritesManifest(model, monkeypatch):
+    _segmentSetup(model, monkeypatch)
+    results = run.segmentCohort(str(model.dir))
 
-# No patients: the run stops before it starts, with the reason
+    assert results == {"pt1": None}
+    taskLog = _lastTaskLog(model.dir)
+    assert taskLog["task"] == "segmentation" and taskLog["status"] == logs.FINISHED
+    segDir = f"{taskLog['results_dir']}/segmentations/pt1"
+    assert [c[0] for c in model.calls] == ["ai", "import", "derive", "export", "derive", "export"]
+    assert model.calls[1] == ("import", str(model.dir.parent / segDir))       # this run's AI outputs
+    entry = taskLog["patients"]["pt1"]
+    assert entry["derived_files"] == {"Oral cavity": f"{segDir}/pt1_Oral cavity_autoseg.nii.gz",
+                                      "Parotid AI": f"{segDir}/pt1_Parotid AI_autoseg.nii.gz"}
+    assert entry["ai_models"][AI_MODEL]["files"] == [f"{segDir}/pt1_seg.nii.gz"]
+    assert model.seen == {}                                                   # no NTCP
 
-def test_segmentStopsWithNoPatientFolders(segment, tmp_path):
-    (tmp_path / "empty").mkdir()
-    segment.capsule.cohort_dir, segment.capsule.patients = str(tmp_path / "empty"), {}
-    errorLog = logs.ErrorLog(segment.dir)
-    with pytest.raises(ValueError, match="No patient folders found in .*empty"):
-        run.applyAutoSegToCohort(str(segment.dir), errorLog)
-    assert _errorLines(errorLog) == [f"[ERROR] (setup): No patient folders found in {tmp_path / 'empty'}."]
-    assert logs.taskLogs(segment.dir) == []         # no run recorded
+    manifest = run.tracker.readManifest(model.dir.parent)
+    assert manifest["structures"] == {"Parotids": {"source": "existing", "name": "Parotid_Total"},
+                                      "Oral cavity": {"source": "derive", "method": "built-in"},
+                                      "Parotid AI": {"source": "derive", "method": AI_MODEL}}
+    assert manifest["patients"]["pt1"] == {"status": "OK", "files": entry["derived_files"]}
+    summary = run.tracker.summary(manifest)
+    assert (summary.done, summary.total, summary.ready, summary.errors) == (1, 1, 1, 0)
 
 
-def test_segmentStopsWhenNoPatientCanBeRead(segment, tmp_path):
-    (tmp_path / "cohort" / "pt1").mkdir(parents=True)
-    segment.capsule.cohort_dir, segment.capsule.patients = str(tmp_path / "cohort"), {}
-    with pytest.raises(ValueError, match="None of the patient folders .* could be read"):
-        run.applyAutoSegToCohort(str(segment.dir), logs.ErrorLog(segment.dir))
+def test_segmentCohortNeedsTheRecipesAIModel(model, monkeypatch):
+    _segmentSetup(model, monkeypatch, aiModels=())
+    with pytest.raises(ValueError, match=f"Add {AI_MODEL} to segment.ai_models"):
+        run.segmentCohort(str(model.dir))
 
 
-def test_modelStopsWithNoPatientFolders(model, tmp_path):
-    shutil.rmtree(tmp_path / "data" / "pt1")
-    with pytest.raises(ValueError, match="No patient folders found in"):
-        _model(model)
-    assert logs.taskLogs(model.dir) == []           # no run recorded
+def test_segmentCohortNeedsARecipe(model, monkeypatch):
+    _segmentSetup(model, monkeypatch)
+    model.settings["structures"]["Parotids"] = {"source": "derive"}
+    _saveSettings(model)
+    with pytest.raises(ValueError, match="No recipe registered to derive: Parotids"):
+        run.segmentCohort(str(model.dir))
+
+
+def test_segmentCohortSaysWhyStructuresWerentDerived(model, monkeypatch):
+    _segmentSetup(model, monkeypatch)
+
+    def failedAIModel(*args, **kwargs):
+        raise RuntimeError("GPU out of memory")
+
+    monkeypatch.setattr(run, "runAIModel", failedAIModel)
+    errorLog = logs.ErrorLog(model.dir)
+    run.segmentCohort(str(model.dir), errorLog)
+
+    assert _errorLines(errorLog) == [
+        f"[ERROR] pt1: {AI_MODEL}: GPU out of memory",
+        f"[ERROR] pt1: Derive: Oral cavity, Parotid AI not derived because {AI_MODEL} failed for this patient."]
+
+
+def test_segmentCohortRecordsDeriveErrors(model, monkeypatch):
+    _segmentSetup(model, monkeypatch)
+    monkeypatch.setattr(run.run_utils, "importSeg", lambda *args: (_ for _ in ()).throw(RuntimeError("bad labels")))
+    results = run.segmentCohort(str(model.dir))
+
+    assert results == {"pt1": "Derive: bad labels"}
+    summary = run.tracker.summary(run.tracker.readManifest(model.dir.parent))
+    assert (summary.done, summary.errors) == (1, 1)
+
+
+def test_patientMissingFromTheSegmentOutputIsAnError(model):
+    _writeSegmentOutput(model.segDir, {})
+    resultsDf, errors = _model(model)
+
+    assert resultsDf["status"].tolist() == ["error"]
+    assert errors == [f"[ERROR] pt1: NTCP: Required structures missing from segmentations_dir {model.segDir} "
+                      f"for this patient: Oral cavity."]

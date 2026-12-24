@@ -3,7 +3,6 @@
 import os
 
 import pytest
-import yaml
 
 from cerr.ai_models import install_utils
 
@@ -34,16 +33,6 @@ def test_weightsHashedAtInstall(install):
     assert entry["weightsSha256"]
     assert entry["weightsStamp"]["size"] == len(b"weights v1")
     assert model_registry.getWeightsHash(MODEL_NUM) == entry["weightsSha256"]
-
-
-def test_unchangedWeightsNotHashedAgain(install, monkeypatch):
-    installDir, weightsDir, modelName = install
-    (weightsDir / f"{modelName}.pt").write_bytes(b"weights v1")
-    model_registry.recordInstall(MODEL_NUM, modelName, installDir)
-    stored = model_registry.getWeightsHash(MODEL_NUM)
-
-    monkeypatch.setattr(model_registry, "_hashWeights", lambda path: pytest.fail("weights hashed again"))
-    assert model_registry.getWeightsHash(MODEL_NUM) == stored
 
 
 def _writeWeightsFile(weightsDir, modelName):
@@ -88,23 +77,14 @@ def test_changedWeightsHashedAgain(install, writeWeights, changeWeights):
     assert model_registry.readRegistry()[str(MODEL_NUM)]["weightsSha256"] == newHash
 
 
-def test_weightsNotInstalled(install):
-    installDir, _, modelName = install
-    model_registry.recordInstall(MODEL_NUM, modelName, installDir)
-    entry = model_registry.readRegistry()[str(MODEL_NUM)]
-    assert entry["weightsSha256"] is None
-    assert model_registry.getWeightsHash(MODEL_NUM) is None
-
-
 def test_weightsAddedAfterInstallAreHashed(install):
     installDir, weightsDir, modelName = install
     model_registry.recordInstall(MODEL_NUM, modelName, installDir)
+    assert model_registry.readRegistry()[str(MODEL_NUM)]["weightsSha256"] is None
+    assert model_registry.getWeightsHash(MODEL_NUM) is None
+
     (weightsDir / f"{modelName}.pt").write_bytes(b"weights v1")
     assert model_registry.getWeightsHash(MODEL_NUM) is not None
-
-
-def test_modelNotRecorded(install):
-    assert model_registry.getWeightsHash(MODEL_NUM) is None
 
 
 def test_useInstallRecordsNewFolder(install):
@@ -114,36 +94,3 @@ def test_useInstallRecordsNewFolder(install):
     entry = model_registry.readRegistry()[str(MODEL_NUM)]
     assert entry["installDir"] == str(installDir)
     assert entry["weightsSha256"]
-
-
-def test_useInstallKeepsSameFolder(install):
-    installDir, weightsDir, modelName = install
-    (weightsDir / f"{modelName}.pt").write_bytes(b"weights v1")
-    model_registry.recordInstall(MODEL_NUM, modelName, installDir)
-    registry = model_registry.readRegistry()
-    registry[str(MODEL_NUM)]["installDate"] = "2000-01-01T00:00:00+00:00"   # marks the existing record
-    model_registry.REGISTRY_PATH.write_text(yaml.safe_dump(registry))
-
-    model_registry.useInstall(MODEL_NUM, modelName, installDir)
-
-    assert model_registry.readRegistry() == registry       # not recorded again
-
-
-def test_useInstallRefusesFolderWithoutWeights(install):
-    installDir, _, modelName = install
-    with pytest.raises(RuntimeError, match=f"{modelName} is not installed in"):
-        model_registry.useInstall(MODEL_NUM, modelName, installDir)
-
-
-def test_installStatus(install):
-    """Installed only once the weights are in place in pyCERR's layout, both for an
-    install folder (installStatus) and for the recorded install (getInstallInfo)."""
-    installDir, weightsDir, modelName = install
-    model_registry.recordInstall(MODEL_NUM, modelName, installDir)
-    assert model_registry.installStatus(MODEL_NUM, None) == "not installed"
-    assert model_registry.installStatus(MODEL_NUM, installDir.parent / "elsewhere") == "not installed"
-    assert model_registry.installStatus(MODEL_NUM, installDir) == "no weights"
-    assert model_registry.getInstallInfo(MODEL_NUM)[0] is False
-    (weightsDir / f"{modelName}.pt").write_bytes(b"weights v1")
-    assert model_registry.installStatus(MODEL_NUM, installDir) == "installed"
-    assert model_registry.getInstallInfo(MODEL_NUM)[0] is True

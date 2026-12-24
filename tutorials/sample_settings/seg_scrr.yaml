@@ -1,5 +1,6 @@
 # Sample settings: segment the stem-cell rich region (SCRR) on CT scans (NRRD).
 # data_dir and install_dir are filled in by the tutorial notebook.
+# No structures are derived: the model's contralateral SCRR needs a dose, and these scans have none.
 input:
   start_from: nrrd
   data_dir: null
@@ -11,6 +12,3 @@ segment:
   ai_models:
   - CT_HN_SMIT
   install_dir: null
-structures:
-  SCRR:
-    source: derive

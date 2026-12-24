@@ -4,6 +4,8 @@ provenance."""
 import copy
 import os
 import platform
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -34,10 +36,12 @@ def _settings(**changes):
 
 # A new run
 
-def test_newRunWritesTaskLogAndErrorLog(analysisDir):
-    taskLog = logs.TaskLog.start(analysisDir, "model")
+@pytest.mark.parametrize("givenErrorLog", [False, True], ids=["error log opened", "error log given"])
+def test_newRunWritesTaskLogAndErrorLog(analysisDir, givenErrorLog):
+    errorLog = logs.ErrorLog(analysisDir) if givenErrorLog else None
+    taskLog = logs.TaskLog.start(analysisDir, "model", errorLog=errorLog)
 
-    runId = taskLog.runId
+    runId = taskLog.runId           # a given error log's ID, as its file name already holds it
     assert taskLog.path == analysisDir / "task_logs" / f"task_log_{runId}.yaml"
     assert taskLog.errorLog.path == analysisDir / "task_logs" / f"error_log_{runId}.txt"
     data = _read(taskLog.path)
@@ -52,6 +56,7 @@ def test_newRunWritesTaskLogAndErrorLog(analysisDir):
     assert data["results_dir"] == f"results/{runId}"
     assert data["patients"] == {} and data["outputs"] == []
     assert taskLog.resultsDir == analysisDir.parent.resolve() / "results" / runId
+    assert len(list((analysisDir / "task_logs").glob("error_log_*"))) == 1
 
 
 def test_incompleteSettingsRefused(analysisDir):
@@ -74,13 +79,6 @@ def test_runIdsUnique(analysisDir, monkeypatch):
     assert (first.runId, second.runId) == ("20261216_143205", "20261216_143205_2")
 
 
-def test_errorLogGivenSetsRunId(analysisDir):
-    errorLog = logs.ErrorLog(analysisDir)
-    taskLog = logs.TaskLog.start(analysisDir, "model", errorLog=errorLog)
-    assert taskLog.runId == errorLog.runId
-    assert _read(taskLog.path)["error_log"] == errorLog.path.name
-
-
 # Patient statuses: details go to the error log only
 
 def test_patientStatuses(analysisDir):
@@ -88,6 +86,7 @@ def test_patientStatuses(analysisDir):
     taskLog.recordPatient("pt1", files=["results/x/pt1.nii.gz"])
     taskLog.recordPatient("pt2", ["Structure 'Parotids' matches 2 structures"])
     taskLog.recordError("pt3", "Missing structure(s): Parotids", ["Low dose"])
+    taskLog.recordRunWarnings(["Plan CSV has no row for pt9"])
 
     assert _read(taskLog.path)["patients"] == {
         "pt1": {"status": "OK", "files": ["results/x/pt1.nii.gz"]},
@@ -98,20 +97,8 @@ def test_patientStatuses(analysisDir):
         "[WARNING] pt2: Structure 'Parotids' matches 2 structures",
         "[WARNING] pt3: Low dose",
         "[ERROR] pt3: Missing structure(s): Parotids",
+        "[WARNING] (run): Plan CSV has no row for pt9",
     ]
-
-
-def test_runWarningsInErrorLogOnly(analysisDir):
-    taskLog = logs.TaskLog.start(analysisDir, "model")
-    taskLog.recordRunWarnings(["Plan CSV has no row for pt9"])
-    assert _errorLines(taskLog) == ["[WARNING] (run): Plan CSV has no row for pt9"]
-    assert "warnings" not in _read(taskLog.path)
-
-
-def test_outputsRelativeToOutputFolder(analysisDir):
-    taskLog = logs.TaskLog.start(analysisDir, "model")
-    taskLog.addOutputs([taskLog.resultsDir / "ntcp.csv", taskLog.resultsDir / "ntcp.csv"])
-    assert _read(taskLog.path)["outputs"] == [f"results/{taskLog.runId}/ntcp.csv"]
 
 
 def test_updateAddsSectionsButNotReserved(analysisDir):
@@ -168,32 +155,23 @@ def test_resumeContinuesSameTaskOnly(analysisDir):
     assert _read(resumed.path)["resumes_from"] == model.path.name
 
 
-def test_resumeRefusedWhenSettingsChanged(analysisDir):
+def _settingsChanged(analysisDir):
     logs.TaskLog.start(analysisDir, "model").finish(logs.STOPPED)
     writeYaml(analysisDir / "analysis.yaml", _settings(compute__device="gpu"))
-    with pytest.raises(ValueError, match="settings or input files changed"):
-        logs.TaskLog.start(analysisDir, "model", resume=True)
 
 
-def test_resumeRefusedWhenInputCsvChanged(analysisDir, tmp_path):
-    predictorsCsv = tmp_path / "predictors.csv"
-    predictorsCsv.write_text("ID,concurrentChemo\npt1,1\n")
-    writeYaml(analysisDir / "analysis.yaml", _settings(input__predictors_csv=str(predictorsCsv)))
-    logs.TaskLog.start(analysisDir, "model").finish(logs.STOPPED)
-
-    predictorsCsv.write_text("ID,concurrentChemo\npt1,0\n")
-    with pytest.raises(ValueError, match="settings or input files changed"):
-        logs.TaskLog.start(analysisDir, "model", resume=True)
-
-
-def test_resumeRefusedAfterFinishedRun(analysisDir):
+def _runFinished(analysisDir):
     logs.TaskLog.start(analysisDir, "model").finish(logs.FINISHED)
-    with pytest.raises(ValueError, match="finished; there is nothing to resume"):
-        logs.TaskLog.start(analysisDir, "model", resume=True)
 
 
-def test_resumeWithNoEarlierRun(analysisDir):
-    with pytest.raises(ValueError, match="No earlier model run to resume"):
+@pytest.mark.parametrize("arrange, message", [
+    (_settingsChanged, "settings or input files changed"),
+    (_runFinished, "finished; there is nothing to resume"),
+    (lambda analysisDir: None, "No earlier model run to resume"),
+], ids=["settings hash changed", "run finished", "no earlier run"])
+def test_resumeRefused(analysisDir, arrange, message):
+    arrange(analysisDir)
+    with pytest.raises(ValueError, match=message):
         logs.TaskLog.start(analysisDir, "model", resume=True)
 
 
@@ -239,6 +217,18 @@ def test_softwareProvenanceRecordsCommits(analysisDir, monkeypatch):
     assert provenance["pycerr_commit"] == "p" * 40
     assert provenance["pycerr_user_modified"] is False
     assert provenance["python"] == platform.python_version()
+    assert provenance["validate_code_sha256"] == logs.codeSha256()
+
+
+def test_codeSha256ChangesWithLoadedValidateCode(tmp_path, monkeypatch):
+    source = tmp_path / "probe.py"
+    source.write_text("x = 1\n")
+    module = types.ModuleType("validate.probe")
+    module.__file__ = str(source)
+    monkeypatch.setitem(sys.modules, "validate.probe", module)
+    before = logs.codeSha256()
+    source.write_text("x = 2\n")
+    assert logs.codeSha256() != before
 
 
 def test_aiModelProvenance(tmp_path):

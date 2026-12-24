@@ -34,7 +34,6 @@ class PatientRecord:
     structures: dict[str, str] = field(default_factory=dict)                # modelled structure mapped to structure name in planC
     predictors: dict[str, float | None] = field(default_factory=dict)  # If None, compute on the fly
     ntcp: float | None = None
-    outcome: float | None = None
 
 
 @dataclass
@@ -48,7 +47,6 @@ class DataCapsule:
     cohort_dir: str | None = None                                      # If beginning from raw data, otherwise None
     predictors_csv: str | None = None                                  # If pre-computed predictors are input via CSV, otherwise None
     plan_structures_csv: str | None = None                             # Optional input CSV specifying structure names, dose plan ID, and fractionation information
-    outcomes_csv: str | None = None                                    # Optional input CSV specifying patient outcomes
     structures: dict[str, dict] = field(default_factory=dict)          # modelled structure mapped to a source: existing (with its
                                                                        # name in the data) or derive (from AI outputs / classic recipe)
     patients: dict[str, PatientRecord] = field(default_factory=dict)   # List of PatientRecords

@@ -5,7 +5,7 @@ operations such as union, intersection, diff etc.
 - Identify the structures required by a dosimetric model, and apply a user-supplied name mapping.
 
 Structures with derivation recipes (STRUCTURE_REGISTRY, end of this file): Oral cavity, Submandibular glands,
-SCRR, Parotids-SCRR
+Contralateral SCRR, Contralateral parotid-SCRR
 """
 
 import json
@@ -13,16 +13,20 @@ import warnings
 from dataclasses import dataclass
 from typing import Callable
 
+import numpy as np
+
 import cerr.dataclasses.structure as cerrStr
+from cerr import dvh as cerrDvh
+from cerr.ai_models import model_list
 from cerr.segmentation import models as segModels
 from cerr.roe import dosimetric_models as doseModels
 
 @dataclass
 class StructureDerivation:
+    """How to make one structure: the function that derives it, and the AI model whose outputs it uses, if any."""
     deriveFn: Callable # deriveFn(planC) -> (structNum, planC): post-process auto-seg outputs,
                        # returns index of new structure and updated planC.
-    aiModelNum: int = None
-    aiModelName: str = None
+    aiModelName: str = None # As in pyCERR's model list, which gives its number
     type: str = 'AI' # 'AI' or 'classic'
 
 STRUCTURE_REGISTRY: dict[str, StructureDerivation] = {}
@@ -40,34 +44,23 @@ def getDerivation(structName):
     return STRUCTURE_REGISTRY.get(structName)
 
 
-def listReqdAISegModels(modelFile):
-    """Names of the AI models whose outputs a dosimetric model's structures are
-    derived from (by their registered recipes), in the order the structures are listed."""
-    aiModels = []
-    for structName in getRequiredStructures(modelFile):
-        derivation = getDerivation(structName)
-        if derivation and derivation.aiModelName and derivation.aiModelName not in aiModels:
-            aiModels.append(derivation.aiModelName)
-    return aiModels
-
-
 def getRequiredAiModels(structNames):
-    """Resolve the AI models needed to auto-segment structNames.
+    """The AI models whose outputs the structures' recipes use.
+
+    Args:
+        structNames (iterable of str): the structures, as named in the model.
 
     Returns:
-        (models, missing) where models is {aiModelNum: aiModelName} for the
-        distinct AI models needed, and missing is the list of structNames
-        with no registered derivation.
+        dict: {model name: model number}, each model once, in the order the structures are listed,
+        e.g. {"CT_HN_SMIT": 7}. Structures with a classic recipe, or none, add nothing. The numbers
+        are pyCERR's; a name not in its model list raises ValueError.
+
+    Raises:
+        ValueError: a recipe's AI model isn't in pyCERR's model list.
     """
-    models = {}
-    missing = []
-    for name in structNames:
-        derivation = STRUCTURE_REGISTRY.get(name)
-        if derivation is None:
-            missing.append(name)
-        else:
-            models[derivation.aiModelNum] = derivation.aiModelName
-    return models, missing
+    derivations = [getDerivation(name) for name in structNames]
+    names = [d.aiModelName for d in derivations if d is not None and d.aiModelName]
+    return {name: model_list.resolveModel(name)[0] for name in names}
 
 
 def loadModelJSON(modelFile):
@@ -174,6 +167,41 @@ def _getIndex(planC, strName):
         raise ValueError(f"Structure '{strName}' not found.")
     return matches[0]
 
+def _identifyContralateralStructure(planC, scanNum,
+                                    structNumV,doseNum=None):
+    """The structure with the lowest mean dose, taken as the contralateral one.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container.
+        scanNum (int): index of the scan the dose is associated with; used if doseNum is None.
+        structNumV (list[int]): indices of the structures to choose from (e.g. left and right).
+        doseNum (int or None): index of the dose; None uses the one dose associated with scanNum.
+
+    Returns:
+        int: the structure's index.
+
+    Raises:
+        ValueError: doseNum is None and scanNum doesn't have exactly one dose, or a structure has no voxels.
+    """
+    if doseNum is None:
+        scanUID = planC.scan[scanNum].scanUID
+        doseNum = [num for num, dose in enumerate(planC.dose) if dose.assocScanUID == scanUID]
+        if len(doseNum) != 1:
+            raise ValueError(f"Found {len(doseNum)} associated doses. Specify doseNum to choose one.")
+        else:
+            doseNum = doseNum[0]
+
+    lowVal = np.inf
+    for structIdx in structNumV:
+        dosesV, volsV, isError = cerrDvh.getDVH(structIdx, doseNum, planC)
+        if isError:
+            raise ValueError(f"Structure '{planC.structure[structIdx].structureName}' has no voxels.")
+        meanDose = cerrDvh.meanDose(dosesV, volsV)
+        if meanDose < lowVal:
+            contraIdx = structIdx
+            lowVal = meanDose
+
+    return contraIdx
 
 def deriveOralCavity(planC, scanNum):
     """Oral cavity: the AI model's Oral_Cavity, renamed.
@@ -206,21 +234,65 @@ def deriveSubmandibularGlands(planC, scanNum):
     return structNum, planC
 
 
-def deriveSCRR(planC, scanNum):
-    modelName = 'SCRR'
+def deriveContralateralSCRR(planC, scanNum, doseNum=None):
+    """SCR region of the contralateral parotid. doseNum defaults to the one dose associated with scanNum.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container, with the parotids, masseters and mandible
+            (Parotid_L, Parotid_R, Masseter_L, Masseter_R, Mandible).
+        scanNum (int): index of the scan.
+        doseNum (int or None): index of the dose used to tell which parotid is contralateral.
+
+    Returns:
+        tuple: (structNum, planC), the structure's index and the updated plan container.
+    """
+    outStructName = 'Contralateral SCRR'
+    modelName = 'SCRR' #Returns `leftSCRR`, `rightSCRR`.
     paramDict = {'structNameDict': {'left_parotid': 'Parotid_L', 'right_parotid': 'Parotid_R',
                                     'left_masseter': 'Masseter_L', 'right_masseter': 'Masseter_R',
                                     'mandible': 'Mandible'}}
     __, __, planC = segModels.run(modelName, planC, scanNum, paramDict)
-    planC = cerrStr.structUnion(['leftSCRR', 'rightSCRR'], planC, unionStructName=modelName)
-    structNum = len(planC.structure) - 1
+
+    # Identify contralateral SCRR
+    structNumV = []
+    structNumV.append(_getIndex(planC, 'Parotid_L'))
+    structNumV.append(_getIndex(planC, 'Parotid_R'))
+    contraStructNum = _identifyContralateralStructure(planC, scanNum, structNumV, doseNum)
+    contraStructName = planC.structure[contraStructNum].structureName
+    if 'L' in contraStructName:
+        structNum = _getIndex(planC, 'leftSCRR')
+    else:
+        structNum = _getIndex(planC, 'rightSCRR')
+
+    planC.structure[structNum].structureName = outStructName
     return structNum, planC
 
 
-def deriveParotidsSCRR(planC, scanNum):
-    outStructName = 'Parotids-SCRR'
-    planC = cerrStr.structUnion(['Parotid_L', 'Parotid_R'], planC, unionStructName='Parotids')
-    planC = cerrStr.structDiff('Parotids','SCRR', planC, diffStructName=outStructName)
+def deriveContralateralParotidMinusSCRR(planC, scanNum, doseNum=None):
+    """Contralateral parotid without its SCR region.
+
+    Args:
+        planC (cerr.plan_container.PlanC): patient's plan container, with Parotid_L, Parotid_R and the
+            derived Contralateral SCRR.
+        scanNum (int): index of the scan.
+        doseNum (int or None): index of the dose used to tell which parotid is contralateral; None uses the
+            one dose associated with scanNum.
+
+    Returns:
+        tuple: (structNum, planC), the structure's index and the updated plan container.
+    """
+    outStructName = 'Contralateral parotid-SCRR'
+
+    # Identify contralateral parotid
+    structNumV = []
+    structNumV.append(_getIndex(planC, 'Parotid_L'))
+    structNumV.append(_getIndex(planC, 'Parotid_R'))
+    structNum = _identifyContralateralStructure(planC, scanNum, structNumV, doseNum)
+    contraStructName = planC.structure[structNum].structureName
+
+    # Subtract SCRR
+    planC = cerrStr.structDiff(contraStructName,'Contralateral SCRR',
+                               planC, diffStructName=outStructName)
     structNum = len(planC.structure) - 1
     return structNum, planC
 
@@ -228,7 +300,7 @@ def deriveParotidsSCRR(planC, scanNum):
 #---------------------------------------------------------------
 # Build registry of structures required across dosimetric models
 #---------------------------------------------------------------
-STRUCTURE_REGISTRY["Oral cavity"] = StructureDerivation(aiModelNum=7, aiModelName="CT_HN_SMIT", deriveFn=deriveOralCavity, type='AI')
-STRUCTURE_REGISTRY["Submandibular glands"] = StructureDerivation(aiModelNum=7, aiModelName="CT_HN_SMIT", deriveFn=deriveSubmandibularGlands, type='AI')
-STRUCTURE_REGISTRY["SCRR"] = StructureDerivation(aiModelNum=None, aiModelName=None, deriveFn=deriveSCRR, type='classic')
-STRUCTURE_REGISTRY["Parotids-SCRR"] = StructureDerivation(aiModelNum=7, aiModelName="CT_HN_SMIT", deriveFn=deriveParotidsSCRR, type='AI')
+STRUCTURE_REGISTRY["Oral cavity"] = StructureDerivation(aiModelName="CT_HN_SMIT", deriveFn=deriveOralCavity, type='AI')
+STRUCTURE_REGISTRY["Submandibular glands"] = StructureDerivation(aiModelName="CT_HN_SMIT", deriveFn=deriveSubmandibularGlands, type='AI')
+STRUCTURE_REGISTRY["Contralateral SCRR"] = StructureDerivation(deriveFn=deriveContralateralSCRR, type='classic')
+STRUCTURE_REGISTRY["Contralateral parotid-SCRR"] = StructureDerivation(aiModelName="CT_HN_SMIT", deriveFn=deriveContralateralParotidMinusSCRR, type='AI')

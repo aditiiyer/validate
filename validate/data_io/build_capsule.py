@@ -1,7 +1,7 @@
 """Build one PatientRecord per patient and attach them to a DataCapsule.
 
-Combines patient discovery with the per-patient CSV inputs (plan_structures_csv,
-predictors_csv, outcomes_csv; see data_import for their formats). Values only
+Combines patient discovery with the per-patient CSV inputs (plan_structures_csv and
+predictors_csv, which also holds the outcomes; see data_import for their formats). Values only
 known once a patient's data is loaded (dose index, computed predictors, NTCP)
 are initialized to None.
 """
@@ -13,7 +13,7 @@ from validate.core.analysis import toDataCapsule
 from validate.core.data_capsule import FileInfo, PatientRecord, PlanInfo
 from validate.data_io.read_inputs import (discoverPatients, inferFileFormat, loadPatientInfo,
                                           getFractionation, _resolveFile, _textField,
-                                          _numericField)
+                                          _numericField, _predictorField)
 
 def buildCapsule(analysisPath, errorLog=None):
     """Read the analysis settings and build every patient's record.
@@ -43,10 +43,12 @@ def buildPatientRecords(dataCapsule, errorLog=None):
 
     Returns:
         list of PatientRecord, sorted by pt_id.
+
+    Raises:
+        Exception: a patient's record can't be built, and errorLog is None.
     """
     planDf = loadPatientInfo(dataCapsule.plan_structures_csv) if dataCapsule.plan_structures_csv else None
     predictorsDf = loadPatientInfo(dataCapsule.predictors_csv) if dataCapsule.predictors_csv else None
-    outcomesDf = loadPatientInfo(dataCapsule.outcomes_csv) if dataCapsule.outcomes_csv else None
 
     if dataCapsule.start_from == "predictors":
         patients = [(ptId, None) for ptId in sorted(predictorsDf.index)]
@@ -54,10 +56,9 @@ def buildPatientRecords(dataCapsule, errorLog=None):
         patients = discoverPatients(dataCapsule.cohort_dir)
 
     ptIds = {ptId for ptId, _ in patients}
-    for csvName, df in (("plan_structures_csv", planDf), ("predictors_csv", predictorsDf),
-                        ("outcomes_csv", outcomesDf)):
-        if df is not None:
-            unmatched = sorted(set(df.index) - ptIds)
+    for csvName, csvDf in (("plan_structures_csv", planDf), ("predictors_csv", predictorsDf)):
+        if csvDf is not None:
+            unmatched = sorted(set(csvDf.index) - ptIds)
             if unmatched:
                 warnings.warn(f"{csvName} has IDs with no matching patient: {unmatched}")
 
@@ -65,8 +66,7 @@ def buildPatientRecords(dataCapsule, errorLog=None):
     for ptId, dataDir in patients:
         try:
             records.append(buildPatientRecord(ptId, dataDir, dataCapsule.structures,
-                                              _row(planDf, ptId), _row(predictorsDf, ptId),
-                                              _row(outcomesDf, ptId)))
+                                              _row(planDf, ptId), _row(predictorsDf, ptId)))
         except Exception as exc:
             if errorLog is None:
                 raise
@@ -74,16 +74,15 @@ def buildPatientRecords(dataCapsule, errorLog=None):
     return records
 
 
-def buildPatientRecord(ptId, dataDir, recipes, planRow=None, predictorsRow=None, outcomesRow=None):
+def buildPatientRecord(ptId, dataDir, recipes, planRow=None, predictorsRow=None):
     """Build a single patient's PatientRecord.
 
     Args:
         ptId (str): patient ID.
         dataDir (str or None): patient folder; None when starting from predictors.
         recipes (dict): analysis-level structure recipes (DataCapsule.structures).
-        planRow, predictorsRow, outcomesRow (pandas.Series or None): this
-            patient's row from plan_structures_csv, predictors_csv and
-            outcomes_csv, or None.
+        planRow, predictorsRow (pandas.Series or None): this patient's row from
+            plan_structures_csv and predictors_csv, or None.
 
     Returns:
         PatientRecord
@@ -98,9 +97,8 @@ def buildPatientRecord(ptId, dataDir, recipes, planRow=None, predictorsRow=None,
 
     if predictorsRow is not None:
         # A blank cell stays None: computed on the fly where possible
-        record.predictors = {col: _numericField(predictorsRow, col) for col in predictorsRow.index}
+        record.predictors = {col: _predictorField(predictorsRow, col) for col in predictorsRow.index}
 
-    record.outcome = _numericField(outcomesRow, "Outcome")
     return record
 
 

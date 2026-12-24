@@ -200,7 +200,7 @@ class TaskLog:
 
         Args:
             analysisDir (str): <output folder>/analysis.
-            task (str): what runs, e.g. "segment", "model", "derive" or a GUI's own task; a resume
+            task (str): what runs, e.g. "segment", "model" or a GUI's own task; a resume
                 continues the last run of the same task.
             settings (dict or None): the run's settings; None reads analysisDir's analysis.yaml.
             details (dict or None): task-specific provenance added to the software provenance
@@ -654,7 +654,11 @@ def aiModelProvenance(aiModel, installDir, weightsSha256=None):
 
 def _provenance():
     """Software provenance: validate's and pyCERR's git commits (and whether
-    either has uncommitted changes) and the Python version."""
+    either has uncommitted changes) and the Python version.
+
+    Returns:
+        dict: the task log's provenance section.
+    """
     import cerr
     validateDir = Path(__file__).resolve().parent
     pycerrDir = Path(cerr.__file__).resolve().parent.parent
@@ -664,7 +668,22 @@ def _provenance():
         "pycerr_commit": _git(pycerrDir, "rev-parse", "HEAD"),
         "pycerr_user_modified": _userModified(pycerrDir),
         "python": platform.python_version(),
+        "validate_code_sha256": codeSha256(),
     }
+
+
+def codeSha256():
+    """SHA-256 of the source files of the validate modules loaded in this process.
+
+    Returns:
+        str: hex digest of each module's name and file hash, in name order.
+    """
+    digest = hashlib.sha256()
+    for name, module in sorted(sys.modules.copy().items()):
+        path = getattr(module, "__file__", None)
+        if (name == "validate" or name.startswith("validate.")) and path:
+            digest.update(f"{name}\0{_fileSha256(path)}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _userModified(repoDir):

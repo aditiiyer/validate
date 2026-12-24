@@ -11,29 +11,6 @@ import SimpleITK as sitk
 from cerr.ai_models import install_utils, run_utils, model_list
 
 from validate.seg import model_registry
-from validate.seg import structures
-
-
-def checkModelsForStructures(structNames):
-    """Resolve install status for the AI models structNames need.
-
-    Structures derived via a "classic" (non cerr.ai_models) method --
-    structures.StructureDerivation.type == 'classic', aiModelNum None --
-    need no install check; getRequiredAiModels still reports them (as
-    aiModelNum None), so they're filtered out here.
-
-    Returns:
-        (models, missingRecipe): models is {aiModelNum: {"name": str, "installed": bool}}
-         for the required AI models.
-    """
-    modelNames, missingRecipe = structures.getRequiredAiModels(structNames)
-    models = {}
-    for num, name in modelNames.items():
-        if num is None: #Classical models
-            continue
-        isInstalled, __ = model_registry.getInstallInfo(num)
-        models[num] = {"name": name, "installed": isInstalled}
-    return models, missingRecipe
 
 
 def installMissingModels(modelNums, installBaseDir, progressCallback=None, force=False, shouldStop=None,
@@ -52,7 +29,8 @@ def installMissingModels(modelNums, installBaseDir, progressCallback=None, force
             skips anything already installed, as before. Also replaces
             the installed weights (install_utils forceWeights).
         shouldStop (callable): optional f() -> bool, checked before each model;
-            True stops there (e.g. the install was aborted).
+            True stops there (e.g. the install was aborted), and weights downloads left
+            unfinished are deleted.
         **installOptions: optional keyword arguments passed on to
             install_utils.main, e.g. weightsUrl, weightsFile, credentials,
             forceWeights, rebuildEnv, update. weightsUrl and weightsFile
@@ -88,6 +66,8 @@ def installMissingModels(modelNums, installBaseDir, progressCallback=None, force
             results.append((modelNum, True, ""))
         except Exception as exc:
             results.append((modelNum, False, str(exc)))
+    if shouldStop and shouldStop():
+        removePartialDownloads(modelNums, installBaseDir)
     return results
 
 

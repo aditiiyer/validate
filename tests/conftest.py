@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 RAW_SETTINGS = {
     "input": {"start_from": "dicom", "data_dir": "/data/cohort", "predictors_csv": None,
-              "plan_structures_csv": None, "outcomes_csv": None},
+              "plan_structures_csv": None},
     "compute": {"device": "cpu"},
     "model": {"name": "Test model", "file": None},
     "segment": {"ai_models": [], "install_dir": None},

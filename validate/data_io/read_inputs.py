@@ -159,8 +159,9 @@ def loadPatientPlanC(record):
 
 
 
-def loadPatientInfo(csvPath):
-    """Read optional CSV files (plan_structures_csv, predictors_csv, outcomes_csv) indexed by patient ID.
+def loadPatientInfo(csvPath, idColumn="ID", raiseErrors=True):
+    """Read a CSV of patient information (e.g. plan_structures_csv, predictors_csv)
+    indexed by patient ID, and check the IDs: the ID column is present, with no duplicates or blanks.
 
     All columns besides "ID" are optional and only consulted when needed:
 
@@ -184,28 +185,44 @@ def loadPatientInfo(csvPath):
         "<predictor>"     - one column per non-dose predictor the model lists,
                               named as in the model file (e.g. "gender",
                               "concurrentChemo"). Values are the numeric codes
-                              from the model's "desc" (e.g. Female = 1).
+                              from the model's "desc" (e.g. Female = 1);
+                              Yes/No (any case) are read as 1/0.
         With raw data, only non-dose predictors are read from this file; dose
         metrics are computed from the images.
 
-    In outcomes_csv:
-
     Args:
-        csvPath (str): path to a CSV with an "ID" column matching the DICOM
-            subdirectory names.
+        csvPath (str): path to the CSV. Values are read as text.
+        idColumn (str): the patient ID column, e.g. "ID" (matching the DICOM
+            subdirectory names).
+        raiseErrors (bool): True: raise one ValueError listing every ID problem.
+            False: return the problems with the data.
 
     Returns:
-        pandas.DataFrame indexed by "ID".
+        pandas.DataFrame indexed by idColumn (not indexed if the column is missing);
+        with raiseErrors=False, (DataFrame, list of str: the ID problems, empty if none).
+
+    Raises:
+        ValueError: the IDs have problems, and raiseErrors is True.
     """
     df = pd.read_csv(csvPath, dtype=str)
     df.columns = df.columns.str.strip()
-    if "ID" not in df.columns:
-        raise ValueError(
-            f"CSV must have an 'ID' column; found columns: {list(df.columns)}")
-    duplicateIds = sorted(df.loc[df["ID"].duplicated(), "ID"].unique())
-    if duplicateIds:
-        raise ValueError(f"{csvPath} has duplicate IDs: {duplicateIds}")
-    return df.set_index("ID")
+    problems = []
+    if idColumn not in df.columns:
+        problems.append(f"CSV must have an '{idColumn}' column; found columns: {list(df.columns)}")
+    else:
+        ids = df[idColumn].dropna()
+        duplicateIds = sorted(ids[ids.duplicated()].unique())
+        if duplicateIds:
+            problems.append(f"{csvPath} has duplicate IDs: {duplicateIds}")
+        blanks = int(df[idColumn].isna().sum())
+        if blanks:
+            problems.append(f"{csvPath} has {blanks} blank ID(s)")
+        df = df.set_index(idColumn)
+    if not raiseErrors:
+        return df, problems
+    if problems:
+        raise ValueError("\n".join(problems))
+    return df
 
 
 def getDoseIndex(planC, patientId=None, patientInfo=None):
@@ -314,6 +331,26 @@ def _textField(patientInfo, column):
     if value is None or pd.isna(value) or not str(value).strip():
         return None
     return str(value).strip()
+
+
+YES_NO_CODES = {"yes": 1.0, "no": 0.0}
+
+
+def _predictorField(predictorsRow, column):
+    """A predictor cell as a number: Yes/No (any case) -> 1/0, else as _numericField.
+
+    Args:
+        predictorsRow (pandas.Series or None): the patient's row from predictors_csv.
+        column (str): the cell's column.
+
+    Returns:
+        float: the number, or None if the row, column or value is missing.
+    """
+    if predictorsRow is not None and column in predictorsRow:
+        code = YES_NO_CODES.get(str(predictorsRow[column]).strip().lower())
+        if code is not None:
+            return code
+    return _numericField(predictorsRow, column)
 
 
 def _numericField(patientInfo, column):
