@@ -37,33 +37,8 @@ sphinx-build -W -b html docs docs/_build/html
 
 Then open `docs/_build/html/index.html`. `-W` turns warnings into errors; fix them all.
 
-The docs build without pyCERR or PyQt5 installed: `docs/conf.py` mocks them for the API
-reference. Building needs Python 3.11 or later.
-
-(regenerating-screenshots)=
-### Regenerating screenshots
-
-The User Guide's screenshots are made by a script that drives the real GUI off screen:
-
-```bash
-python docs/_scripts/make_screenshots.py
-```
-
-Run it in VALIDATE's environment (it needs PyQt5 and pyCERR). It writes
-`docs/_static/images/*.png`. It uses a demo cohort of empty folders and the example CSVs in
-`docs/_static/examples/`, so no patient data appears in the images. Runs and installs aren't
-executed; their progress is set directly.
-
-Rerun it whenever the GUI changes, and commit the updated images with the change. To add a
-screenshot, add a step to the script and reference the image from the page:
-
-````markdown
-```{image} /_static/images/<name>.png
-:alt: What the image shows.
-:class: screenshot
-:width: 640px
-```
-````
+The docs build without pyCERR installed: `docs/conf.py` mocks it for the API reference.
+Building needs Python 3.11 or later.
 
 ## Releases
 

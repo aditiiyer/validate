@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "validate"
-version = "0.7.0"
+version = "0.8.0"
 description = "Apply NTCP models to a patient cohort and review their calibration and performance."
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -32,9 +32,6 @@ dependencies = [
 
 [project.urls]
 "Homepage" = "https://github.com/cerr/VALIDATE"
-
-[project.gui-scripts]
-validate = "validate.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["validate*"]

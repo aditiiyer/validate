@@ -39,20 +39,3 @@ see {doc}`../developer_guide/architecture`.
    validate.seg.model_registry
    validate.modeling.apply_model
 ```
-
-## GUI
-
-```{eval-rst}
-.. autosummary::
-   :toctree: generated
-   :nosignatures:
-
-   validate.gui.xerostomia_gui.main_window
-   validate.gui.xerostomia_gui.segment_tab
-   validate.gui.xerostomia_gui.model_tab
-   validate.gui.xerostomia_gui.performance_tab
-   validate.gui.progress_and_logging
-   validate.gui.worker
-   validate.gui.theme
-   validate.gui.notify
-```

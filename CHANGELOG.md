@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-24
+
+### Added
+
+- `input.segmentations_dir`: a Segment output folder, which `applyModelToCohort` reads structures from.
+- Model hyperparameters are validated via pyCERR before a run.
+- `evaluation/`: discrimination, calibration and Brier score for logistic and Cox models, with bootstrap
+  confidence intervals; comparison with reference cohorts and published values; plots.
+- Results workbooks and plot export.
+- Yes/No values in the predictors CSV are read as 1/0. Blank patient IDs are reported.
+- Task logs record a hash of the validate code that ran.
 
 ### Changed
 
@@ -16,6 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run can be resumed if its settings and input CSVs are unchanged.
 - `analysis.yaml` has a section recording GUI selections. It may be incomplete while
   selections are made, and is checked in full before a run.
+- Segmentation is separate from modeling: `applyModelToCohort` no longer derives structures. They must be
+  in the patient's data or in a Segment output.
+- `applyAutoSegToCohort` renamed `runAISeg`. 
+- `deriveStructuresForCohort` renamed `segmentCohort`. `segmentCohort` runs the AI models, derives the structures the dosimetric model needs, and writes a
+  manifest (`analysis/segmentation.yaml`) listing each patient's files.
+- SCRR and Parotids-SCRR replaced by Contralateral SCRR and Contralateral parotid-SCRR. The contralateral
+  parotid is the one with the lower mean dose.
+- AI model numbers are looked up in pyCERR's registry by name.
+- Valid analysis settings are listed in `core/valid_settings.py`.
+
+### Removed
+
+- `outcomes_csv`. Outcomes are a column of the predictors CSV.
 
 ## [0.7.0] - 2026-12-11
 
